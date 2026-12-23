@@ -21,6 +21,7 @@ from ._spectral import (
     sigmoid,
     softmax_1d,
     spectral_variance,
+    spectral_variance_scalar,
     validate_optional_n,
     validate_runtime_args,
     validate_z_R,
@@ -95,10 +96,13 @@ def _estimate_rho_overlap(
     1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2)) (no hard regime exit).
     """
     U, lam = spec.U, spec.lam
-    if lam.size == 0:
-        return 0.0
-    pos = lam > 1e-6 * max(1.0, float(np.max(lam)))
-    m = int(np.sum(pos))
+    p = z1.shape[0]
+    lam_max = max(1.0, float(np.max(lam)) if lam.size > 0 else 0.0, float(spec.lam_tail))
+    pos = (lam > 1e-6 * lam_max) if lam.size > 0 else np.zeros(0, dtype=bool)
+    m_exp = int(np.sum(pos))
+    n_tail = int(spec.n_null_implicit) if (spec.n_null_implicit > 0 and spec.lam_tail > 1e-6 * lam_max) else 0
+    has_tail = n_tail > 0
+    m = m_exp + n_tail
     if m <= 3:
         return 0.0
 
@@ -108,19 +112,56 @@ def _estimate_rho_overlap(
     s2_2, s_2 = max(1e-12, fit2.sigma2), fit2.s_mismatch
     ar_1 = float(fit1.diagnostics.get("a_res", 0.0)) if getattr(fit1, "diagnostics", None) else 0.0
     ar_2 = float(fit2.diagnostics.get("a_res", 0.0)) if getattr(fit2, "diagnostics", None) else 0.0
-    d1 = spectral_variance(lam, s2_1, s_1, fit1.tau2_inf, a_res=ar_1)
-    d2 = spectral_variance(lam, s2_2, s_2, fit2.tau2_inf, a_res=ar_2)
 
-    u1 = (U.T @ r1)[pos] / np.sqrt(d1[pos])
-    u2 = (U.T @ r2)[pos] / np.sqrt(d2[pos])
-    if float(np.std(u1)) < 1e-12 or float(np.std(u2)) < 1e-12:
+    if lam.size > 0:
+        d1 = spectral_variance(lam, s2_1, s_1, fit1.tau2_inf, a_res=ar_1)
+        d2 = spectral_variance(lam, s2_2, s_2, fit2.tau2_inf, a_res=ar_2)
+        utr1 = U.T @ r1
+        utr2 = U.T @ r2
+        u1 = utr1[pos] / np.sqrt(d1[pos]) if m_exp > 0 else np.zeros(0, dtype=np.float64)
+        u2 = utr2[pos] / np.sqrt(d2[pos]) if m_exp > 0 else np.zeros(0, dtype=np.float64)
+    else:
+        d1 = np.zeros(0, dtype=np.float64)
+        d2 = np.zeros(0, dtype=np.float64)
+        utr1 = np.zeros(0, dtype=np.float64)
+        utr2 = np.zeros(0, dtype=np.float64)
+        u1 = np.zeros(0, dtype=np.float64)
+        u2 = np.zeros(0, dtype=np.float64)
+
+    if has_tail:
+        d1_t = spectral_variance_scalar(spec.lam_tail, s2_1, s_1, fit1.tau2_inf, a_res=ar_1)
+        d2_t = spectral_variance_scalar(spec.lam_tail, s2_2, s_2, fit2.tau2_inf, a_res=ar_2)
+        def _orth_perp(vec: np.ndarray, ut_v: np.ndarray) -> np.ndarray:
+            if lam.size == 0:
+                return vec.copy()
+            rp = vec - U @ ut_v
+            return rp - U @ (U.T @ rp)
+        r1_perp = _orth_perp(r1, utr1)
+        r2_perp = _orth_perp(r2, utr2)
+        u2_sum = (
+            spec.u2_row_sum
+            if spec.u2_row_sum is not None
+            else (np.clip(np.sum(spec.U2, axis=1), 0.0, 1.0) if lam.size > 0 else np.zeros(p, dtype=np.float64))
+        )
+        h_perp = np.maximum(0.0, 1.0 - u2_sum)
+    else:
+        d1_t = 1.0
+        d2_t = 1.0
+        r1_perp = np.zeros(0, dtype=np.float64)
+        r2_perp = np.zeros(0, dtype=np.float64)
+        h_perp = np.zeros(0, dtype=np.float64)
+
+    # Exact O(m)-invariant RMS norm guard (avoids basis-dependent centering of np.std).
+    ss1 = float(np.dot(u1, u1)) + (float(np.dot(r1_perp, r1_perp)) / d1_t if has_tail else 0.0)
+    ss2 = float(np.dot(u2, u2)) + (float(np.dot(r2_perp, r2_perp)) / d2_t if has_tail else 0.0)
+    if not (math.isfinite(ss1) and math.isfinite(ss2)) or math.sqrt(max(0.0, ss1) / float(m)) < 1e-12 or math.sqrt(max(0.0, ss2) / float(m)) < 1e-12:
         return 0.0
 
     # Dimensionless posterior signal energy E[||b_t||^2] / sigma2_t (0 on nulls; scale-invariant)
     # times isotropic LD-mismatch fraction wm_{tk} (0 on matched LD; scale-invariant).
     lo_p = math.log(1.0 + max(1.0, spec.m_eff))
 
-    lp_unif = np.full(z1.shape[0], -math.log(z1.shape[0]), dtype=np.float64)
+    lp_unif = np.full(p, -math.log(p), dtype=np.float64)
 
     step_cap = max(1, int(math.ceil(spec.m_eff)))
 
@@ -134,27 +175,46 @@ def _estimate_rho_overlap(
             e_fit = float(np.sum(qa_f * fit.alpha * fit.mu2)) / s2_v
         else:
             e_fit = 0.0
-        # Project residual onto range(R_psd) and require strict Mahalanobis Lyapunov decrease
-        # so indefinite LD matrices cannot diverge exponentially and ker(R) mismatch cannot spin.
-        Up = spec.U[:, pos]
-        lp_pos = lam[pos]
-        u_cur = Up.T @ r_v
-        e_mahal = float(np.sum((u_cur * u_cur) / lp_pos))
+        # Project residual onto range(R_psd) (explicit positive modes + implicit positive tail) and
+        # require strict Mahalanobis Lyapunov decrease so indefinite LD matrices cannot diverge.
+        if m_exp > 0:
+            Up = U if m_exp == lam.size else U[:, pos]
+            lp_pos = lam if m_exp == lam.size else lam[pos]
+            ut_rv = U.T @ r_v
+            u_cur = ut_rv if m_exp == lam.size else ut_rv[pos]
+            e_mahal = float(np.sum((u_cur * u_cur) / lp_pos))
+        else:
+            Up = np.zeros((p, 0), dtype=np.float64)
+            lp_pos = np.zeros(0, dtype=np.float64)
+            ut_rv = (U.T @ r_v) if lam.size > 0 else np.zeros(0, dtype=np.float64)
+            u_cur = np.zeros(0, dtype=np.float64)
+            e_mahal = 0.0
+        if has_tail:
+            t_cur = _orth_perp(r_v, ut_rv)
+            e_mahal += float(np.dot(t_cur, t_cur)) / spec.lam_tail
+        else:
+            t_cur = np.zeros(0, dtype=np.float64)
         if not math.isfinite(e_mahal) or e_mahal <= 0.0:
             return e_fit
         snp_med = float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN
-        pos_f = pos.astype(np.float64)
-        h_pos = spec.U2 @ pos_f
+        h_pos = (spec.U2 @ pos.astype(np.float64)) if lam.size > 0 else np.zeros(p, dtype=np.float64)
+        if has_tail:
+            h_pos = h_pos + h_perp
         hp_m = h_pos > 1e-30 * max(1.0, float(np.max(h_pos)))
         if np.any(hp_m):
-            v_mahal = np.zeros(lam.size, dtype=np.float64)
-            v_mahal[pos] = u_cur / np.sqrt(lp_pos)
-            y_mahal = (U @ v_mahal)[hp_m]
+            y_mahal_full = np.zeros(p, dtype=np.float64)
+            if m_exp > 0:
+                v_mahal = np.zeros(lam.size, dtype=np.float64)
+                v_mahal[pos] = u_cur / np.sqrt(lp_pos)
+                y_mahal_full = U @ v_mahal
+            if has_tail:
+                y_mahal_full = y_mahal_full + t_cur / math.sqrt(spec.lam_tail)
+            y_mahal = y_mahal_full[hp_m]
             spec_med = float(np.median((y_mahal * y_mahal) / h_pos[hp_m])) / _CHI2_1_MEDIAN
         else:
             spec_med = snp_med
         s2_p = max(1e-12, min(snp_med, spec_med), max(0.0, s2_v - ar_v) * max(0.0, 1.0 - s_v))
-        a_p = np.full(r_v.shape[0], 1.0 / s2_p, dtype=np.float64)
+        a_p = np.full(p, 1.0 / s2_p, dtype=np.float64)
         e_add = 0.0
         r_cur = r_v
         for st in range(step_cap):
@@ -162,16 +222,37 @@ def _estimate_rho_overlap(
             if v_p <= 0.0 or not math.isfinite(lm_p) or (st > 0 and lm_p <= lo_p):
                 break
             qa = sigmoid(lm_p - lo_p)
-            u_next = u_cur - lp_pos * (Up.T @ (qa * al_p * mu_p))
-            e_next = float(np.sum((u_next * u_next) / lp_pos))
+            b_step = qa * al_p * mu_p
+            if lam.size > 0:
+                ut_b = U.T @ b_step
+            else:
+                ut_b = np.zeros(0, dtype=np.float64)
+            if m_exp > 0:
+                u_next = u_cur - lp_pos * ut_b[pos]
+                e_next = float(np.sum((u_next * u_next) / lp_pos))
+            else:
+                u_next = u_cur
+                e_next = 0.0
+            if has_tail:
+                b_perp = _orth_perp(b_step, ut_b)
+                t_next = t_cur - spec.lam_tail * b_perp
+                e_next += float(np.dot(t_next, t_next)) / spec.lam_tail
+            else:
+                t_next = t_cur
             if not math.isfinite(e_next) or e_next >= e_mahal * (1.0 - 1e-12):
                 break
             e_add += qa * float(np.sum(al_p * mu2_p)) / s2_p
             if lm_p <= lo_p:
                 break
             u_cur = u_next
+            t_cur = t_next
             e_mahal = e_next
-            r_cur = Up @ u_cur
+            if m_exp > 0 and has_tail:
+                r_cur = Up @ u_cur + t_cur
+            elif m_exp > 0:
+                r_cur = Up @ u_cur
+            else:
+                r_cur = t_cur
         return e_fit + e_add
 
     eb1 = _signal_energy(r1, fit1, s2_1, s_1, ar_1)
@@ -179,33 +260,62 @@ def _estimate_rho_overlap(
     # Exact per-mode sampling-noise variance fraction s2*(1-s)*lam_k / d_{tk} in (0, 1]:
     # equals 1 under matched LD and smoothly downweights modes inflated by LD mismatch
     # (s > 0, a_res > 0, or tau2 > 0).
-    f1_k = np.clip((s2_1 * (1.0 - s_1) * lam[pos]) / np.maximum(d1[pos], 1e-12), 0.0, 1.0)
-    f2_k = np.clip((s2_2 * (1.0 - s_2) * lam[pos]) / np.maximum(d2[pos], 1e-12), 0.0, 1.0)
-    wm1 = np.clip(1.0 - f1_k, 0.0, 1.0)
-    wm2 = np.clip(1.0 - f2_k, 0.0, 1.0)
-    w = (1.0 / (1.0 + wm1 * eb1)) * (1.0 / (1.0 + wm2 * eb2))
-    sw = float(np.sum(w))
+    if m_exp > 0:
+        f1_k = np.clip((s2_1 * (1.0 - s_1) * lam[pos]) / np.maximum(d1[pos], 1e-12), 0.0, 1.0)
+        f2_k = np.clip((s2_2 * (1.0 - s_2) * lam[pos]) / np.maximum(d2[pos], 1e-12), 0.0, 1.0)
+        wm1 = np.clip(1.0 - f1_k, 0.0, 1.0)
+        wm2 = np.clip(1.0 - f2_k, 0.0, 1.0)
+        w = (1.0 / (1.0 + wm1 * eb1)) * (1.0 / (1.0 + wm2 * eb2))
+    else:
+        f1_k = np.zeros(0, dtype=np.float64)
+        f2_k = np.zeros(0, dtype=np.float64)
+        w = np.zeros(0, dtype=np.float64)
+    if has_tail:
+        f1_t = min(1.0, max(0.0, (s2_1 * (1.0 - s_1) * spec.lam_tail) / max(d1_t, 1e-12)))
+        f2_t = min(1.0, max(0.0, (s2_2 * (1.0 - s_2) * spec.lam_tail) / max(d2_t, 1e-12)))
+        wm1_t = min(1.0, max(0.0, 1.0 - f1_t))
+        wm2_t = min(1.0, max(0.0, 1.0 - f2_t))
+        w_t = (1.0 / (1.0 + wm1_t * eb1)) * (1.0 / (1.0 + wm2_t * eb2))
+    else:
+        f1_t = 0.0
+        f2_t = 0.0
+        w_t = 0.0
+    sw = float(np.sum(w)) + (float(n_tail) * w_t if has_tail else 0.0)
     if not math.isfinite(sw) or sw <= 3.0:
         return 0.0
 
-    # Exact O(m)-invariant, C^infty ZCA-whitened SNP-space bivariate Student-t (nu=3) scatter M-estimator.
-    # Under any rotation Q in O(m) within repeated or near-degenerate eigenspaces, Up @ (sw_k * u_t)
-    # is invariant to machine precision, odd under joint allele recoding, and globally convergent.
+    # For fixed fits, rotating an exactly repeated eigenblock preserves the
+    # weighted SNP-space projection. Joint allele recoding applies the same
+    # SNP signs to both traits, leaving the scatter cross-products unchanged.
+    # Include the active flat complement without constructing its basis.
     w_pos = np.maximum(w, 0.0)
     sw_k = np.sqrt(w_pos)
-    w_full = np.zeros(lam.size, dtype=np.float64)
-    w_full[pos] = w_pos
-    h_w = spec.U2 @ w_full
+    h_w = np.zeros(p, dtype=np.float64)
+    if m_exp > 0:
+        w_full = np.zeros(lam.size, dtype=np.float64)
+        w_full[pos] = w_pos
+        h_w = spec.U2 @ w_full
+    if has_tail and w_t > 0.0:
+        h_w = h_w + w_t * h_perp
     hp_w = h_w > 1e-30 * max(1.0, float(np.max(h_w)))
     if not np.any(hp_w):
         return 0.0
     inv_sh = 1.0 / np.sqrt(h_w[hp_w])
-    v1_full = np.zeros(lam.size, dtype=np.float64)
-    v2_full = np.zeros(lam.size, dtype=np.float64)
-    v1_full[pos] = sw_k * u1
-    v2_full[pos] = sw_k * u2
-    y1 = (U @ v1_full)[hp_w] * inv_sh
-    y2 = (U @ v2_full)[hp_w] * inv_sh
+    y1_full = np.zeros(p, dtype=np.float64)
+    y2_full = np.zeros(p, dtype=np.float64)
+    if m_exp > 0:
+        v1_full = np.zeros(lam.size, dtype=np.float64)
+        v2_full = np.zeros(lam.size, dtype=np.float64)
+        v1_full[pos] = sw_k * u1
+        v2_full[pos] = sw_k * u2
+        y1_full = U @ v1_full
+        y2_full = U @ v2_full
+    if has_tail and w_t > 0.0:
+        sw_t = math.sqrt(w_t)
+        y1_full = y1_full + (sw_t / math.sqrt(d1_t)) * r1_perp
+        y2_full = y2_full + (sw_t / math.sqrt(d2_t)) * r2_perp
+    y1 = y1_full[hp_w] * inv_sh
+    y2 = y2_full[hp_w] * inv_sh
     wn_p = h_w[hp_w] / float(np.sum(h_w[hp_w]))
     c11 = y1 * y1
     c22 = y2 * y2
@@ -226,7 +336,6 @@ def _estimate_rho_overlap(
             v1, v2, v12 = nv1, nv2, nv12
             break
         v1, v2, v12 = nv1, nv2, nv12
-    wn = w / sw
     rho_raw = float(np.clip(v12 / math.sqrt(max(1e-24, v1 * v2)), -0.95, 0.95))
 
     # Continuous Fisher-z James-Stein positive-part shrinkage (Var(z_F) = 1 / (sw - 3),
@@ -240,8 +349,8 @@ def _estimate_rho_overlap(
     # Under shared-sample nulls (eb1 = eb2 = 0), Cov(u1_k, u2_k) = rho * (u_k^T R_true u_k)
     # scales identically with Var(u_tk), so fid = 1 on nulls and attenuates only when
     # signal-coupled LD mismatch leakage (wm * eb > 0) is present.
-    f1_bar = max(1e-12, float(np.sum(wn * f1_k)))
-    f2_bar = max(1e-12, float(np.sum(wn * f2_k)))
+    f1_bar = max(1e-12, (float(np.sum(w * f1_k)) + (float(n_tail) * w_t * f1_t if has_tail else 0.0)) / sw)
+    f2_bar = max(1e-12, (float(np.sum(w * f2_k)) + (float(n_tail) * w_t * f2_t if has_tail else 0.0)) / sw)
     r1_m = (1.0 - f1_bar) / f1_bar
     r2_m = (1.0 - f2_bar) / f2_bar
     fid = 1.0 / math.sqrt((1.0 + r1_m * eb1) * (1.0 + r2_m * eb2))

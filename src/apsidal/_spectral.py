@@ -1011,21 +1011,12 @@ def _subspace_eigh(
     ev, ec = eigh(B0, check_finite=False)
     Q0 = np.ascontiguousarray(Q0 @ ec)
     Y0 = np.ascontiguousarray(Y0 @ ec)
-    if Q0.shape[1] == n_dim:
-        ev_k = ev[-k_take:]
-        U_k = Q0[:, -k_take:]
-        RU_k = Y0[:, -k_take:]
-        scale = max(1.0, float(np.max(np.abs(ev_k))))
-        diff_k = RU_k - U_k * ev_k[None, :]
-        res = float(np.sqrt(np.max(np.einsum("ij,ij->j", diff_k, diff_k)))) / scale
-        return (ev_k, U_k, res, Q0, Y0) if return_basis else (ev_k, U_k, res)
-
     def _trim_ties(ev_all: np.ndarray, Q_all: np.ndarray, Y_all: np.ndarray) -> tuple[Any, ...]:
         ev_k = ev_all[-k_take:]
         U_k = Q_all[:, -k_take:]
         RU_k = Y_all[:, -k_take:]
         scale = max(1.0, float(np.max(np.abs(ev_k))))
-        if l_dim > k_take and k_take < n_dim:
+        if ev_all.size > k_take and k_take < n_dim:
             cut_val = float(ev_all[-(k_take + 1)])
             if abs(float(ev_k[0]) - cut_val) <= 1e-6 * scale:
                 keep = ev_k > cut_val + 1e-6 * scale
@@ -1038,6 +1029,9 @@ def _subspace_eigh(
         diff_out = RU_k - U_k * ev_k[None, :]
         res_out = float(np.sqrt(np.max(np.einsum("ij,ij->j", diff_out, diff_out)))) / scale_out
         return (ev_k, U_k, res_out, Q_all, Y_all) if return_basis else (ev_k, U_k, res_out)
+
+    if Q0.shape[1] == n_dim:
+        return _trim_ties(ev, Q0, Y0)
 
     # Zero-oversample edge case (e.g. k_req == n_dim - 1): expand via exact Block-Krylov
     if l_dim <= k_take:
