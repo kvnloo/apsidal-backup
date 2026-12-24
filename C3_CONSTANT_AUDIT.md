@@ -445,3 +445,21 @@ AST scan of `src/apsidal/*.py`: `2,827` numeric literals (`2,742 -> 2,827`, `+68
 | `_finemap.py:1429,2275` | `max_diff = max(max_diff, 1e-2)` | `HARMLESS_FLAT` (`INFRA/TILE` mirror) | Lanczos mirror of dense convergence-guard bump forcing one extra sweep after component entry/prune. |
 | `_coloc.py:224,234,391,409,738` | `-0.95`, `0.95` | `HARMLESS_FLAT` (`INFRA/TILE` mirror) | Lanczos `coloc()` overlap correlation clip mirroring dense `[-0.95, 0.95]`. |
 | `_finemap.py:635,1752,1919` | `0.02` | `HARMLESS_FLAT` (`INFRA/TILE` mirror) | Lanczos repair `pi_c` cap mirroring dense `min(0.02, 2.0 / p)`. |
+
+### `v0.11.0` Constant-Inventory Addendum (`AST = 5,648` Python numeric literals, `POST_BUMP_SHA = 9162468c4674e52ed55974adbf644fdb26f76f1f07e0eb2577d54a6669b997ae`)
+
+Rows `#1`–`#24` above carry full `0.5x / 2x` perturbation sweeps; the **9** new `v0.11.0` sensitive-constant groups (`#25`–`#33`) below are inventoried openly with programmatically verified code-line citations and scheduled for dedicated `0.5x / 2x` sweeps in `v0.12.0`:
+
+| # | Constant(s) | Exact Location | Classification | Role |
+|---|---|---|---|---|
+| 25 | `tr_s1 < 0.99`, `|r| >= 0.15`, `tau2 > 1e-4`, `cut = 0.01` | `_finemap.py:3950,3995,4016,4035,4047` | OPEN (`v0.11.0`, sweep pending) | Stage 1 exact-ELBO matched-LD `1 -> 2` split and correlated `(l, m)` argmax swap triggers |
+| 26 | `1 - trust <= 0.02`, `q > 0.25`, `k > 12`, `0.95` | `_finemap.py:2027,2030,2034,2062` | OPEN (`v0.11.0`, sweep pending) | Stage 3 M1 joint 2-effect pair-sweep activity, top-12 cap, and trust gate |
+| 27 | `0.5`; `1.0`-SD bg subtraction & `2.0` `s_cau` multiplier | `_finemap.py:1828,1829,784,785,794,2489,2709`, `_meta_n.py:452` | OPEN (`v0.11.0`, sweep pending) | Smooth `K = 0` ranking PIP cap (`< 0.5`) and neighbor-corroborated `R2` mismatch variance (`2.0 * s_cau * ... * min(sh_s^2, z^2)`, `1.0`-SD subtraction) |
+| 28 | `rho = 0.25`, `cut = 40.0`, `seed = 64`, `p > 2048`, `512..2048`, `20.0`-nat band, `min_ev` margin `6.0` | `_pairs.py:87,316,317,318,443,575,579,580,581,612` | OPEN (`v0.11.0`, sweep pending) | Matrix-free 2-effect pair kernel near-field cutoff, pruning window, dynamic active width (`512..2,048` within `20.0` nats of peak), and exact `min_ev` upper-bound safety margin |
+| 29 | `0.10` | `_link.py:588` | OPEN (`v0.11.0`, sweep pending) | V2G-EB tempered peak cis-contact background weight |
+| 30 | `w_eq = 0.5` | `_meta_n.py:1820`, `_finemap.py:3547` | OPEN (`v0.11.0`, sweep pending) | Smooth linear pair-sweep blend `wb = (w_eq - 0.5) / 0.5` under per-variant vector `n` (dense & connected sparse) |
+| 31 | `200.0` | `_pairs.py:280`, `csrc/apsidal_core.cpp:2115` | OPEN (`v0.11.0`, sweep pending) | Smooth sigmoid slot-preference slope in 2-effect conditional-Gaussian kernel |
+| 32 | `2048`, `1e-4`, `4096`, `3072` | `_meta_n.py:35,835,841,888` | OPEN (`v0.11.0`, sweep pending) | Vector-`n` dense crossover (`2,048`/`4,096`), exact `Y Y^T` tier-rank cap (`3,072`), and `d_n` tier merge tolerance (`1e-4`) |
+| 33 | `tr_s1 < 0.99`, `|r| >= 0.15`, `tau2 > 1e-4` | `_meta_n.py:1579,1620,1641` | OPEN (`v0.11.0`, sweep pending) | Vector-`n` Stage 1 exact-ELBO matched-LD `1 -> 2` split triggers (parity with Row `#25`) |
+
+Total open sensitive-constant groups: **33** (+ **3** declared priors).

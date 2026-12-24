@@ -604,6 +604,8 @@ def _clean_for_coloc(
             _clean_only=True, _local_mismatch_scale=True,
         )
     if clean_init is not None:
+        if isinstance(clean_init, tuple) and len(clean_init) == 2 and clean_init[0] in ("meta", "lanczos"):
+            return clean_init[1]
         uz, s2_0, sr_0 = clean_init
         pre: tuple[float, float] | None = (s2_0, sr_0)
     else:
@@ -660,13 +662,15 @@ def _extract_conditional_marginal_comps(
             lo_bg = math.log(1.0 + max(1.0, spec.m_eff))
             r_bg = r_bg - spec.rmatvec(sigmoid(lm_bg - lo_bg) * al_bg * mu_bg)
         med_bg = float(np.median(r_bg * r_bg)) / _CHI2_1_MEDIAN
-        s2_raw = max(1.0, min(s2_nobg, med_bg))
+        med_zc = float(np.median(zc * zc)) / _CHI2_1_MEDIAN
+        s2_raw = max(1.0, min(s2_nobg, med_bg, med_zc))
         ls_bg = math.log(s2_raw)
         js_bg = max(0.0, 1.0 - 2.0 / max(max(1.0, spec.m_eff) * ls_bg * ls_bg, 1e-12))
         s2_bg = math.exp(ls_bg * js_bg)
     else:
         s2_bg = 1.0
     if L > 0:
+        is_vec_n = bool(getattr(fit, "diagnostics", None) and fit.diagnostics.get("per_variant_n"))
         lo_p = math.log(1.0 + max(1.0, spec.m_eff))
         ql = np.array([sigmoid(float(lm) - lo_p) for lm in fit.lbf], dtype=np.float64)
         n_eff = max(1.0, float(np.sum(ql)))
@@ -694,6 +698,12 @@ def _extract_conditional_marginal_comps(
                 a_l = 1.0 / (s2_bg + np.maximum(var_tot - var_comp[l], 0.0))
             else:
                 a_l = np.full(p, 1.0 / s2_bg, dtype=np.float64)
+            if is_vec_n and fit.lbf_variable.shape == (L, p) and np.all(np.isfinite(fit.lbf_variable[l])):
+                # Preserve exact per-variant-n log Bayes factors computed under Sigma_0 = R * M
+                lv_fit = np.asarray(fit.lbf_variable[l], dtype=np.float64)
+                v_fit = float(fit.diagnostics.get("max_prior_var", v_alt)) if float(fit.lbf[l]) > 0.0 else float(v_alt)
+                comps.append((lv_fit, max(v_fit, 1e-6), r_l, a_l))
+                continue
             _, _, _, lv, lm, v_opt = _ser_step(a_l, r_l * a_l, lp, use_native=ser_nat, n_threads=n_threads)
             if v_opt > 0.0 and lm > 0.0:
                 comps.append((lv, float(v_opt), r_l, a_l))
@@ -730,12 +740,20 @@ def _compute_pair_components(
 ) -> tuple[list[tuple[np.ndarray, np.ndarray]], float, float]:
     """Compute list of (lbf_5vec, joint_log_snp_h4) across all active component pairs (l, m)."""
     same_ld = spec2 is None
+    any_vec_n = bool(
+        (getattr(fit1, "diagnostics", None) and fit1.diagnostics.get("per_variant_n"))
+        or (getattr(fit2, "diagnostics", None) and fit2.diagnostics.get("per_variant_n"))
+    )
     if not same_ld:
         if rho_override is not None and abs(float(rho_override)) > 1e-3:
             raise ValueError("Non-zero rho_overlap is only supported when R2 is None (shared LD matrix)")
         rho = 0.0
     elif rho_override is not None:
-        rho = float(np.clip(rho_override, -0.95, 0.95))
+        if any_vec_n and abs(float(rho_override)) > 1e-3:
+            raise ValueError("Non-zero rho_overlap is not supported with per-variant vector n")
+        rho = 0.0 if any_vec_n else float(np.clip(rho_override, -0.95, 0.95))
+    elif any_vec_n:
+        rho = 0.0
     else:
         rho = _estimate_rho_overlap(z1, z2, spec1, fit1, fit2)
 
@@ -748,7 +766,7 @@ def _compute_pair_components(
     c1_list, n1_eff = _extract_conditional_marginal_comps(z1, spec1, fit1, lp1, v_alt1, use_native, nt_ser, z_clean=z1_clean, use_native_ser=use_native_ser)
     c2_list, n2_eff = _extract_conditional_marginal_comps(z2, spec1 if same_ld else spec2, fit2, lp2, v_alt2, use_native, nt_ser, z_clean=z2_clean, use_native_ser=use_native_ser)
 
-    use_overlap = same_ld and abs(rho) > 1e-3
+    use_overlap = same_ld and abs(rho) > 1e-3 and (not any_vec_n)
     pair_entries: list[tuple[np.ndarray, np.ndarray]] = []
     for lv1, v1, r1, a1 in c1_list:
         for lv2, v2, r2, a2 in c2_list:
@@ -807,8 +825,8 @@ def coloc(
     z1: np.ndarray,
     z2: np.ndarray,
     R: np.ndarray,
-    n1: float | None = None,
-    n2: float | None = None,
+    n1: float | np.ndarray | None = None,
+    n2: float | np.ndarray | None = None,
     R2: np.ndarray | None = None,
     fit1: FineMapResult | None = None,
     fit2: FineMapResult | None = None,
@@ -843,8 +861,8 @@ def coloc(
         factors are always returned in ``result.diagnostics``.
     """
     device, be, nt = validate_runtime_args(device, backend, n_threads)
-    n1 = validate_optional_n(n1, "n1")
-    n2 = validate_optional_n(n2, "n2")
+    n1 = validate_optional_n(n1, "n1", allow_vector=True)
+    n2 = validate_optional_n(n2, "n2", allow_vector=True)
     rho_overlap = _validate_rho(rho_overlap)
     p1_per_snp = _validate_open_unit(p1_per_snp, "p1_per_snp")
     p12_frac = _validate_open_unit(p12_frac, "p12_frac")
@@ -862,6 +880,8 @@ def coloc(
     if z1_a.shape != z2_a.shape:
         raise ValueError("z1 and z2 must have identical length")
     p = z1_a.shape[0]
+    n1 = validate_optional_n(n1, "n1", p=p, allow_vector=True)
+    n2 = validate_optional_n(n2, "n2", p=p, allow_vector=True)
 
     spec1 = prepare_spectral_ld(R1_a, device=device, n_threads=nt)
     spec2 = prepare_spectral_ld(R2_a, device=device, n_threads=nt) if R2_a is not None else None
@@ -930,8 +950,8 @@ def coloc_batch(
             R2_a = None
         if z2_a.ndim != 1 or z2_a.shape != z1_a.shape:
             raise ValueError("z1 and z2 must have identical 1D shape in coloc_batch")
-        validate_optional_n(item.get("n1"), "n1")
-        validate_optional_n(item.get("n2"), "n2")
+        validate_optional_n(item.get("n1"), "n1", p=z1_a.shape[0], allow_vector=True)
+        validate_optional_n(item.get("n2"), "n2", p=z1_a.shape[0], allow_vector=True)
         rho_ov = _validate_rho(item.get("rho_overlap"))
         spec1 = prepare_spectral_ld(R1_a, device=device, n_threads=nt)
         spec2 = prepare_spectral_ld(R2_a, device=device, n_threads=nt) if R2_a is not None else None
@@ -1031,6 +1051,7 @@ def coloc_multi(
         raise ValueError("n_list length mismatch")
 
     z0, R_val = validate_z_R(z_list[0], np.asarray(R, dtype=np.float64))
+    p = z0.shape[0]
     spec_m = prepare_spectral_ld(R_val, device=device, n_threads=nt_arg)
     z_arrs = []
     z_cleans = []
@@ -1038,7 +1059,7 @@ def coloc_multi(
     for t in range(T):
         zt, _ = (z0, spec_m) if t == 0 else validate_z_R(z_list[t], spec_m)
         z_arrs.append(zt)
-        n_t = validate_optional_n(n_list[t], f"n_list[{t}]") if (n_list is not None and n_list[t] is not None) else None
+        n_t = validate_optional_n(n_list[t], f"n_list[{t}]", p=p, allow_vector=True) if (n_list is not None and n_list[t] is not None) else None
         ft, init_t = _solve_single_locus(zt, spec_m, n=n_t, device=device, backend=be, n_threads=nt_arg, _return_clean_init=True)
         fits.append(ft)
         z_cleans.append(_clean_for_coloc(zt, spec_m, be != "numpy", nt_arg, clean_init=init_t))

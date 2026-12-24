@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify structural and numerical integrity of APSIDAL v0.10.0 benchmarks/numbers.json.
+"""Verify structural and numerical integrity of APSIDAL v0.11.0 benchmarks/numbers.json.
 
 This script checks the packaged provenance JSON for non-finite values, schema
 fields, and invariant counts. Re-running the full benchmark suite from scratch
@@ -27,8 +27,8 @@ def verify_numbers(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     data = json.loads(text, parse_constant=_reject_nonfinite)
     assert data["package"] == "apsidal"
-    assert data["version"] == "0.10.0"
-    assert data["base_version"] == "0.9.0"
+    assert data["version"] == "0.11.0"
+    assert data["base_version"] == "0.10.0"
     assert data["dev_odd"]["n_cases"] == 1073
     assert data["blind_even"]["n_cases"] == 1073
     for _sk in ("blind_v2", "blind_v3", "blind_v4", "blind_v5", "blind_v6", "blind_v7"):
@@ -36,7 +36,13 @@ def verify_numbers(path: Path) -> None:
     assert data["diagnostics"]["nan_count"] == 0
     assert data["diagnostics"]["inf_count"] == 0
     assert data["verification"]["v040_open_kept_cliffs_count"] == 10
-    assert data["diagnostics"]["version"] == "0.10.0"
+    assert data["diagnostics"]["version"] == "0.11.0"
+    assert data["verification"]["v011_open_kept_cliffs_count"] == 33
+    qs = data["verification"]["v011_quality_sprint"]
+    assert qs["open_sensitive_constants_count"] == 33
+    assert qs["ast_literal_count"] == 5648
+    assert qs["pytest_native_passed"] == 206
+    assert qs["pytest_pure_python_passed"] == 205
     assert data["verification"]["v040_twin_reference_with_a_res"]["max_abs_pip_diff"] <= 1e-11
     assert sum(x["fp"] for x in data["verification"]["v040_structureless_gaussian_nulls"].values()) == 0
     assert data["verification"]["v040_synthetic_null_total_8splits_2400"]["v040"] == 21

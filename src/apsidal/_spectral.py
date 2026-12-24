@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 from functools import lru_cache
 import math
+import warnings
 import os
 import sys
 import threading
@@ -401,7 +402,15 @@ class SpectralLD:
 
     def u2_matvec(self, w: np.ndarray) -> np.ndarray:
         if self._blocks is None:
-            return self.U2 @ w
+            if self.U2.size > 0:
+                return self.U2 @ w
+            out = np.empty(self.p, dtype=np.float64)
+            tile = 4096
+            for s in range(0, self.p, tile):
+                e = min(self.p, s + tile)
+                Uc = self.U[s:e]
+                out[s:e] = (Uc * Uc) @ w
+            return out
         out = np.zeros(self.p, dtype=np.float64)
         for snp_idx, mode_idx, _, U2_m in self._blocks:
             out[snp_idx] = U2_m @ w[mode_idx]
@@ -724,15 +733,51 @@ def validate_runtime_args(
     return device, be, nt
 
 
-def validate_optional_n(n: float | None, name: str = "n") -> float | None:
+def validate_optional_n(
+    n: float | np.ndarray | None,
+    name: str = "n",
+    p: int | None = None,
+    allow_vector: bool = False,
+) -> float | np.ndarray | None:
+    """Validate optional sample size ``n`` (positive finite scalar, or length-p 1D vector when allowed).
+
+    A constant vector returns its scalar float value so downstream solvers execute the
+    identical scalar code path with bit-for-bit parity.
+    """
     if n is None:
         return None
-    if isinstance(n, bool):
-        raise ValueError(f"{name} must be a positive finite number")
-    nv = float(n)
-    if not np.isfinite(nv) or nv <= 0.0:
-        raise ValueError(f"{name} must be a positive finite number, got {n!r}")
-    return nv
+    if isinstance(n, (bool, np.bool_, str, bytes, complex, np.complexfloating, dict, set)):
+        raise ValueError(f"{name} must be a positive finite number" + (" or 1D array" if allow_vector else ""))
+    if isinstance(n, (int, float, np.integer, np.floating)):
+        nv = float(n)
+        if not np.isfinite(nv) or nv <= 0.0:
+            raise ValueError(f"{name} must be a positive finite number, got {n!r}")
+        return nv
+    if not allow_vector:
+        raise ValueError(f"{name} must be a positive finite scalar number, got {type(n).__name__}")
+    if isinstance(n, (list, tuple)):
+        if any(isinstance(x, (bool, np.bool_, str, bytes, complex, np.complexfloating)) for x in n):
+            raise ValueError(f"{name} vector must contain only positive finite real numbers")
+    arr = np.asarray(n)
+    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.number) or np.issubdtype(arr.dtype, np.complexfloating):
+        raise ValueError(f"{name} must contain only positive finite real numbers, got dtype {arr.dtype}")
+    if arr.ndim == 0:
+        nv = float(arr.item())
+        if not np.isfinite(nv) or nv <= 0.0:
+            raise ValueError(f"{name} must be a positive finite number, got {n!r}")
+        return nv
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be a scalar or 1D array, got shape {arr.shape}")
+    if arr.size == 0:
+        raise ValueError(f"{name} must be non-empty")
+    if p is not None and arr.size != p:
+        raise ValueError(f"{name} length {arr.size} != z length {p}")
+    arr_f = np.ascontiguousarray(arr, dtype=np.float64)
+    if not np.all(np.isfinite(arr_f)) or np.any(arr_f <= 0.0):
+        raise ValueError(f"{name} must contain strictly positive finite values")
+    if p is not None and float(arr_f.min()) == float(arr_f.max()):
+        return float(arr_f[0])
+    return arr_f
 
 
 def _want_cuda(device: str | None, n_dim: int) -> bool:
@@ -778,6 +823,11 @@ def clear_ld_cache() -> None:
     with _EIGH_CACHE_LOCK:
         _EIGH_CACHE.clear()
         _EIGH_CACHE_BYTES = 0
+    try:
+        from ._pairs import clear_pair_cache
+        clear_pair_cache()
+    except Exception:
+        pass
 
 
 def _canonicalize_signs(U: np.ndarray, inplace: bool = False) -> np.ndarray:
@@ -3590,3 +3640,340 @@ def fit_spectral_basis_is(
     lr_stat = max(0.0, w_tot * (f_notau - f_tau))
     out_tau[3] = sigmoid(lr_stat) * out_tau[3]
     return out_tau
+
+
+def _meta_overlap_scale(n_vec: np.ndarray) -> np.ndarray:
+    """Scale-invariant per-variant relative sample-size square-root d_j = sqrt(n_j / max(n)) in (0, 1]."""
+    n_max = float(np.max(n_vec))
+    return np.sqrt(np.maximum(n_vec / n_max, 1e-300))
+
+
+def _sparse_meta_cov(R_csr: sp.csr_matrix, d_n: np.ndarray) -> sp.csr_matrix:
+    """Exact O(nnz) matrix-free nested-cohort covariance Sigma_0 = R * M, M_jk = min(d_j, d_k) / max(d_j, d_k)."""
+    R_c = R_csr.tocsr().astype(np.float64, copy=True)
+    p = int(R_c.shape[0])
+    counts = np.diff(R_c.indptr)
+    if R_c.nnz > 0:
+        rows = np.repeat(np.arange(p, dtype=np.int64), counts)
+        cols = R_c.indices
+        dr = d_n[rows]
+        dc = d_n[cols]
+        scale = np.minimum(dr, dc) / np.maximum(dr, dc)
+        scale[rows == cols] = 1.0
+        R_c.data *= scale
+    R_c.setdiag(1.0)
+    R_c.eliminate_zeros()
+    return R_c.tocsr()
+
+
+def _factored_meta_matmat(
+    X_mat: np.ndarray,
+    d_n: np.ndarray,
+    V: np.ndarray,
+    iso_mask: np.ndarray | None = None,
+    tile: int = 256,
+    scale: float = 1.0,
+) -> np.ndarray:
+    """Exact matrix-free Y = (R * M) @ V for factored R = scale * X_mat^T X_mat (unit diagonal).
+
+    Uses sorted prefix/suffix accumulation in O(p * n_ref * k) time and O((n_ref + tile) * k) scratch RAM.
+    """
+    n_ref, p = X_mat.shape
+    is_1d = (V.ndim == 1)
+    V_2d = V[:, None] if is_1d else np.asarray(V, dtype=np.float64)
+    k = V_2d.shape[1]
+    order = np.argsort(d_n, kind="mergesort")
+    d_s = d_n[order]
+    Y_s = np.zeros((p, k), dtype=np.float64)
+
+    acc_pref = np.zeros((n_ref, k), dtype=np.float64)
+    for start in range(0, p, tile):
+        end = min(p, start + tile)
+        idx = order[start:end]
+        Xt = X_mat[:, idx]
+        Vt = V_2d[idx, :]
+        dt = d_s[start:end]
+        if start > 0:
+            Y_s[start:end, :] += (scale * (Xt.T @ acc_pref)) / dt[:, None]
+        R_tt = scale * (Xt.T @ Xt)
+        np.fill_diagonal(R_tt, 1.0)
+        M_tt = np.minimum(dt[:, None], dt[None, :]) / np.maximum(dt[:, None], dt[None, :])
+        Y_s[start:end, :] += (R_tt * M_tt) @ Vt
+        acc_pref += Xt @ (dt[:, None] * Vt)
+
+    acc_suff = np.zeros((n_ref, k), dtype=np.float64)
+    n_tiles = (p + tile - 1) // tile
+    for ti in range(n_tiles - 1, -1, -1):
+        start = ti * tile
+        end = min(p, start + tile)
+        idx = order[start:end]
+        Xt = X_mat[:, idx]
+        Vt = V_2d[idx, :]
+        dt = d_s[start:end]
+        if end < p:
+            Y_s[start:end, :] += (scale * dt[:, None]) * (Xt.T @ acc_suff)
+        acc_suff += Xt @ (Vt / dt[:, None])
+
+    Y = np.empty_like(Y_s)
+    Y[order, :] = Y_s
+    if iso_mask is not None and np.any(iso_mask):
+        Y[iso_mask, :] = V_2d[iso_mask, :]
+    return Y[:, 0] if is_1d else Y
+
+
+def _local_lanczos_for_meta_cols(
+    R_meta_csr: sp.csr_matrix,
+    R_orig_csr: sp.csr_matrix,
+    d_n: np.ndarray,
+    need_idx: np.ndarray,
+    max_m: int = 16,
+    s_probe: float = 0.05,
+    tol_res: float = 1e-3,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Batched sparse SpGEMM local Lanczos quadrature for h_j = d_n * R_orig[:, j] on Sigma_0 = R_meta.
+
+    Only called on variants j that have at least one LD neighbor k with d_k > d_j; all other
+    variants satisfy h_j = d_j * Sigma_0[:, j] identically and reuse spec_M's existing quadrature.
+    Returns (h_norm2, h_th, h_w) with shapes ((n_need,), (n_need, max_m), (n_need, max_m)).
+    """
+    n_need = int(need_idx.size)
+    out_n2 = np.zeros(n_need, dtype=np.float64)
+    out_th = np.zeros((n_need, max_m), dtype=np.float64)
+    out_w = np.zeros((n_need, max_m), dtype=np.float64)
+    if n_need == 0:
+        return out_n2, out_th, out_w
+
+    R_orig_csc = R_orig_csr.tocsc()
+    batch_tile = 512
+    for b0 in range(0, n_need, batch_tile):
+        b1 = min(n_need, b0 + batch_tile)
+        b_cnt = b1 - b0
+        cols_j = need_idx[b0:b1]
+        H_sub = R_orig_csc[:, cols_j].tocsc().astype(np.float64, copy=True)
+        if H_sub.nnz > 0:
+            H_sub.data *= d_n[H_sub.indices]
+        n2_vec = np.asarray(H_sub.multiply(H_sub).sum(axis=0)).ravel()
+        out_n2[b0:b1] = n2_vec
+        nrm_vec = np.sqrt(np.maximum(n2_vec, 1e-300))
+        cnt_h = np.diff(H_sub.indptr)
+        if H_sub.nnz > 0:
+            H_sub.data /= np.repeat(nrm_vec, cnt_h)
+
+        alphas_mat = np.zeros((b_cnt, max_m), dtype=np.float64)
+        betas_mat = np.zeros((b_cnt, max_m), dtype=np.float64)
+        k_len = np.zeros(b_cnt, dtype=np.int32)
+        active_local = np.arange(b_cnt, dtype=np.int64)
+        V_cur = H_sub
+        V_prev: sp.csc_matrix | None = None
+        b_prev: np.ndarray | None = None
+        for k in range(max_m):
+            if active_local.size == 0:
+                break
+            W = (R_meta_csr @ V_cur).tocsc()
+            if k > 0 and V_prev is not None and b_prev is not None:
+                vp_sc = V_prev.copy()
+                cnt_p = np.diff(vp_sc.indptr)
+                if cnt_p.size > 0:
+                    vp_sc.data *= np.repeat(b_prev, cnt_p)
+                W = (W - vp_sc).tocsc()
+            a_vec = np.asarray(V_cur.multiply(W).sum(axis=0)).ravel()
+            alphas_mat[active_local, k] = a_vec
+            k_len[active_local] = k + 1
+            vc_sc = V_cur.copy()
+            cnt_c = np.diff(vc_sc.indptr)
+            if cnt_c.size > 0:
+                vc_sc.data *= np.repeat(a_vec, cnt_c)
+            W = (W - vc_sc).tocsc()
+            b_vec = np.sqrt(np.maximum(0.0, np.asarray(W.multiply(W).sum(axis=0)).ravel()))
+            if k == max_m - 1:
+                break
+            still = b_vec > 1e-13
+            betas_mat[active_local, k] = b_vec
+            if tol_res > 0.0 and k >= 5:
+                s_eff = s_probe if s_probe > 0.0 else 0.05
+                al_sub = alphas_mat[active_local, : k + 1]
+                be_sub = betas_mat[active_local, :k]
+                c_sc = al_sub[:, 0] + s_eff
+                ok_sc = still & (c_sc > 1e-12)
+                prod_sc = np.ones_like(c_sc)
+                q_sc = np.where(ok_sc, 1.0 / np.where(ok_sc, c_sc, 1.0), 0.0)
+                d_last = q_sc.copy()
+                for ii in range(1, k + 1):
+                    bi = be_sub[:, ii - 1]
+                    ratio_sc = np.where(ok_sc, bi / np.where(ok_sc, c_sc, 1.0), 0.0)
+                    prod_sc = np.where(ok_sc, prod_sc * ratio_sc * ratio_sc, 0.0)
+                    c_sc = (al_sub[:, ii] + s_eff) - bi * ratio_sc
+                    ok_sc = ok_sc & (c_sc > 1e-12) & np.isfinite(prod_sc)
+                    d_last = np.where(ok_sc, prod_sc / np.where(ok_sc, c_sc, 1.0), d_last)
+                    q_sc = np.where(ok_sc, q_sc + d_last, q_sc)
+                conv_sc = ok_sc & (np.abs(d_last) <= tol_res * np.maximum(q_sc, 1e-12))
+                if bool(np.any(conv_sc)):
+                    betas_mat[active_local[conv_sc], k] = 0.0
+                still = still & (~conv_sc)
+            keep_idx = np.flatnonzero(still)
+            if keep_idx.size == 0:
+                break
+            if keep_idx.size < active_local.size:
+                V_prev = V_cur[:, keep_idx].tocsc()
+                W = W[:, keep_idx].tocsc()
+                b_next = b_vec[keep_idx]
+                active_local = active_local[keep_idx]
+            else:
+                V_prev = V_cur
+                b_next = b_vec
+            inv_b = 1.0 / b_next
+            cnt_w = np.diff(W.indptr)
+            if W.nnz > 0:
+                W.data *= np.repeat(inv_b, cnt_w)
+            V_cur = W
+            b_prev = b_next
+
+        for loc in range(b_cnt):
+            idx_out = b0 + loc
+            ke = int(k_len[loc])
+            if ke == 1:
+                out_th[idx_out, 0] = alphas_mat[loc, 0]
+                out_w[idx_out, 0] = 1.0
+            else:
+                th, Z = eigh_tridiagonal(
+                    alphas_mat[loc, :ke],
+                    betas_mat[loc, : ke - 1],
+                    check_finite=False,
+                )
+                wt = Z[0, :] * Z[0, :]
+                wt_s = float(np.sum(wt))
+                if wt_s > 0.0:
+                    wt /= wt_s
+                out_th[idx_out, :ke] = th
+                out_w[idx_out, :ke] = wt
+    return out_n2, out_th, out_w
+
+
+def check_beta_scale(
+    beta: np.ndarray,
+    n: float | np.ndarray,
+    *,
+    se: np.ndarray | None = None,
+    z: np.ndarray | None = None,
+    af: np.ndarray | None = None,
+    warn: bool = False,
+) -> dict[str, Any]:
+    """Check whether summary-statistic betas are 1-SD genotype-standardized or per-allele.
+
+    Evaluates the dimensionless identity ``r_j = (|beta_j| / |z_j|) * sqrt(n_j) = se_j * sqrt(n_j)``
+    against ``1.0`` (1-SD genotype-standardized) and ``1 / sqrt(2 * af_j * (1 - af_j)) >= sqrt(2)``
+    (per-allele on a unit-variance trait; with ``af``, also uses phenotype-SD-invariant log-dispersion).
+    """
+    b_arr = np.asarray(beta, dtype=np.float64)
+    if b_arr.ndim != 1 or b_arr.size == 0 or not np.all(np.isfinite(b_arr)):
+        raise ValueError("beta must be a non-empty 1D array of finite numbers")
+    p = int(b_arr.shape[0])
+    n_val = validate_optional_n(n, "n", p=p, allow_vector=True)
+    if n_val is None:
+        raise ValueError("n must be provided as a positive finite scalar or length-p array")
+    n_arr = np.full(p, float(n_val), dtype=np.float64) if isinstance(n_val, float) else n_val
+    sqrt_n = np.sqrt(n_arr)
+
+    if se is None and z is None:
+        raise ValueError("At least one of se or z must be provided to check_beta_scale")
+
+    if se is not None:
+        se_arr = np.asarray(se, dtype=np.float64)
+        if se_arr.shape != (p,) or not np.all(np.isfinite(se_arr)) or np.any(se_arr <= 0.0):
+            raise ValueError(f"se must be a length-{p} array of strictly positive finite values")
+    else:
+        se_arr = None
+
+    if z is not None:
+        z_arr = np.asarray(z, dtype=np.float64)
+        if z_arr.shape != (p,) or not np.all(np.isfinite(z_arr)):
+            raise ValueError(f"z must be a length-{p} array of finite values")
+    else:
+        z_arr = None
+
+    if se_arr is not None:
+        ratios = se_arr * sqrt_n
+        valid = np.isfinite(ratios) & (ratios > 0.0)
+        if z_arr is not None:
+            z_from_bs = b_arr / se_arr
+            info_mask = (np.abs(z_arr) > 1e-6) & (np.abs(b_arr) > 0.0)
+            if np.any(info_mask):
+                rel_err = float(
+                    np.median(
+                        np.abs(z_from_bs[info_mask] - z_arr[info_mask])
+                        / np.maximum(1.0, np.abs(z_arr[info_mask]))
+                    )
+                )
+                if rel_err > 0.1:
+                    raise ValueError(
+                        f"Inconsistent beta/se vs z summary statistics (median relative diff {rel_err:.3f} > 0.1)"
+                    )
+    else:
+        assert z_arr is not None
+        valid = (np.abs(z_arr) > 0.0) & (np.abs(b_arr) > 0.0)
+        ratios = np.zeros(p, dtype=np.float64)
+        ratios[valid] = (np.abs(b_arr[valid]) / np.abs(z_arr[valid])) * sqrt_n[valid]
+
+    af_arr: np.ndarray | None = None
+    if af is not None:
+        af_raw = np.asarray(af, dtype=np.float64)
+        if af_raw.shape != (p,):
+            raise ValueError(f"af shape {af_raw.shape} != ({p},)")
+        af_ok = np.isfinite(af_raw) & (af_raw > 0.0) & (af_raw < 1.0)
+        valid = valid & af_ok
+        af_arr = af_raw
+
+    idx = np.flatnonzero(valid)
+    if idx.size == 0:
+        return {
+            "scale": "unknown",
+            "median_ratio": float("nan"),
+            "ratio_min": float("nan"),
+            "ratio_max": float("nan"),
+            "n_checked": 0,
+            "err_std": float("nan"),
+            "err_per_allele": float("nan"),
+            "max_distortion_factor": float("nan"),
+        }
+
+    r_use = ratios[idx]
+    log_r = np.log(r_use)
+    med_r = float(np.median(r_use))
+    err_std = float(np.median(np.abs(log_r)))
+
+    if af_arr is not None:
+        af_use = af_arr[idx]
+        exp_pa = 1.0 / np.sqrt(2.0 * af_use * (1.0 - af_use))
+        log_pa = np.log(r_use / exp_pa)
+        err_pa = float(np.median(np.abs(log_pa)))
+        disp_std = float(np.median(np.abs(log_r - float(np.median(log_r)))))
+        disp_pa = float(np.median(np.abs(log_pa - float(np.median(log_pa)))))
+        max_dist = float(np.max(exp_pa))
+        if idx.size >= 2 and float(np.max(exp_pa)) > float(np.min(exp_pa)) * (1.0 + 1e-6) and abs(disp_std - disp_pa) > 1e-6:
+            scale = "genotype_standardized" if disp_std < disp_pa else "per_allele"
+        else:
+            scale = "genotype_standardized" if err_std < err_pa else "per_allele"
+    else:
+        hw_mid = 2.0 ** 0.25
+        err_pa = float(np.median(np.abs(log_r - 0.5 * math.log(2.0))))
+        max_dist = float("nan")
+        scale = "genotype_standardized" if med_r < hw_mid else "per_allele"
+
+    if warn and scale == "genotype_standardized":
+        msg = (
+            f"Summary-statistic betas appear 1-SD genotype-standardized "
+            f"(median (|beta|/|z|)*sqrt(n) = {med_r:.3f} ~ 1.0 rather than 1/sqrt(2*af*(1-af)) >= sqrt(2)). "
+            f"Divide by sqrt(2*af*(1-af)) before comparing per-allele effect sizes across studies or AFs."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=2)
+
+    return {
+        "scale": scale,
+        "median_ratio": med_r,
+        "ratio_min": float(np.min(r_use)),
+        "ratio_max": float(np.max(r_use)),
+        "n_checked": int(idx.size),
+        "err_std": err_std,
+        "err_per_allele": err_pa,
+        "max_distortion_factor": max_dist,
+    }

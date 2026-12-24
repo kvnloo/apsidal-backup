@@ -135,6 +135,28 @@ def _load_library_unlocked(path: str) -> ctypes.CDLL | None:
                 ctypes.c_int32,
             ]
             lib.apsidal_csr_local_lanczos_subset_f64.restype = None
+        if hasattr(lib, "apsidal_pair_csr_f64"):
+            lib.apsidal_pair_csr_f64.argtypes = [
+                _F64_P, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+                ctypes.c_double, ctypes.c_double, _F64_P,
+                ctypes.POINTER(ctypes.c_int64), _I32_P, _F64_P,
+                ctypes.c_double, ctypes.c_double, _F64_P, _F64_P, _F64_P,
+                ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+                _F64_P, _F64_P, _F64_P, _I32_P, _F64_P, _F64_P,
+                ctypes.POINTER(ctypes.c_int64),
+            ]
+            lib.apsidal_pair_csr_f64.restype = None
+        if hasattr(lib, "apsidal_pair_rows_f64"):
+            lib.apsidal_pair_rows_f64.argtypes = [
+                _F64_P, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+                ctypes.c_double, ctypes.c_double, _F64_P,
+                _I32_P, ctypes.c_int32, _I32_P, _I32_P, ctypes.c_int32,
+                _F64_P, _I32_P, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                _F64_P, _F64_P, _F64_P, ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+                _F64_P, _F64_P, _F64_P, _I32_P, _F64_P, _F64_P,
+                ctypes.POINTER(ctypes.c_int64),
+            ]
+            lib.apsidal_pair_rows_f64.restype = None
         if hasattr(lib, "apsidal_csr_lanczos_f64"):
             lib.apsidal_csr_lanczos_f64.argtypes = [
                 _F64_P, _I32_P, _I32_P, ctypes.c_int32,
@@ -510,3 +532,151 @@ def csr_lanczos(
     return float(out_nrm.value), out_V[:k_eff], out_a[:k_eff], out_b[: max(0, k_eff - 1)]
 
 
+
+
+def pair_csr(
+    x: np.ndarray,
+    kap_corr: float,
+    kap_iso: float,
+    phi: float,
+    block_scale: float,
+    l_score: np.ndarray | None,
+    ptr: np.ndarray,
+    idx: np.ndarray,
+    val: np.ndarray,
+    Vs: float,
+    Vw: float,
+    lp: np.ndarray,
+    sl: np.ndarray | None,
+    sm: np.ndarray | None,
+    best_in: float,
+    cut: float,
+    mode: int,
+    out_6p: np.ndarray,
+    top_sw: np.ndarray,
+    top_m: np.ndarray,
+    top_E: float,
+) -> tuple[float, float, float, int] | None:
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "apsidal_pair_csr_f64"):
+        return None
+    xc = _as_f64(x)
+    lpc = _as_f64(lp)
+    ptrc = np.ascontiguousarray(ptr, dtype=np.int64)
+    idxc = np.ascontiguousarray(idx, dtype=np.int32)
+    valc = _as_f64(val)
+    lsc = _as_f64(l_score) if l_score is not None else None
+    slc = _as_f64(sl) if sl is not None else None
+    smc = _as_f64(sm) if sm is not None else None
+    out_best = ctypes.c_double(float(best_in))
+    out_tot = ctypes.c_double(0.0)
+    out_top_E = ctypes.c_double(float(top_E))
+    out_np = ctypes.c_int64(0)
+    _NULL_F64 = ctypes.POINTER(ctypes.c_double)()
+    lib.apsidal_pair_csr_f64(
+        xc.ctypes.data_as(_F64_P),
+        ctypes.c_int32(int(xc.shape[0])),
+        ctypes.c_double(float(kap_corr)),
+        ctypes.c_double(float(kap_iso)),
+        ctypes.c_double(float(phi)),
+        ctypes.c_double(float(block_scale)),
+        lsc.ctypes.data_as(_F64_P) if lsc is not None else _NULL_F64,
+        ptrc.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        idxc.ctypes.data_as(_I32_P),
+        valc.ctypes.data_as(_F64_P),
+        ctypes.c_double(float(Vs)),
+        ctypes.c_double(float(Vw)),
+        lpc.ctypes.data_as(_F64_P),
+        slc.ctypes.data_as(_F64_P) if slc is not None else _NULL_F64,
+        smc.ctypes.data_as(_F64_P) if smc is not None else _NULL_F64,
+        ctypes.c_double(float(best_in)),
+        ctypes.c_double(float(cut)),
+        ctypes.c_int32(int(mode)),
+        out_6p.ctypes.data_as(_F64_P),
+        ctypes.byref(out_best),
+        ctypes.byref(out_tot),
+        top_sw.ctypes.data_as(_I32_P),
+        top_m.ctypes.data_as(_F64_P),
+        ctypes.byref(out_top_E),
+        ctypes.byref(out_np),
+    )
+    return float(out_best.value), float(out_tot.value), float(out_top_E.value), int(out_np.value)
+
+
+def pair_rows(
+    x: np.ndarray,
+    kap_corr: float,
+    kap_iso: float,
+    phi: float,
+    block_scale: float,
+    l_score: np.ndarray | None,
+    S_idx: np.ndarray,
+    npre_S: np.ndarray,
+    C_idx: np.ndarray,
+    RR: np.ndarray,
+    rank_arr: np.ndarray,
+    rho: float,
+    Vs: float,
+    Vw: float,
+    lp: np.ndarray,
+    sl: np.ndarray | None,
+    sm: np.ndarray | None,
+    best_in: float,
+    cut: float,
+    mode: int,
+    out_6p: np.ndarray,
+    top_sw: np.ndarray,
+    top_m: np.ndarray,
+    top_E: float,
+) -> tuple[float, float, float, int] | None:
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "apsidal_pair_rows_f64"):
+        return None
+    xc = _as_f64(x)
+    lpc = _as_f64(lp)
+    Sc = np.ascontiguousarray(S_idx, dtype=np.int32)
+    nprec = np.ascontiguousarray(npre_S, dtype=np.int32)
+    Cc = np.ascontiguousarray(C_idx, dtype=np.int32)
+    RRc = _as_f64(RR)
+    rkc = np.ascontiguousarray(rank_arr, dtype=np.int32)
+    lsc = _as_f64(l_score) if l_score is not None else None
+    slc = _as_f64(sl) if sl is not None else None
+    smc = _as_f64(sm) if sm is not None else None
+    out_best = ctypes.c_double(float(best_in))
+    out_tot = ctypes.c_double(0.0)
+    out_top_E = ctypes.c_double(float(top_E))
+    out_np = ctypes.c_int64(0)
+    _NULL_F64 = ctypes.POINTER(ctypes.c_double)()
+    lib.apsidal_pair_rows_f64(
+        xc.ctypes.data_as(_F64_P),
+        ctypes.c_int32(int(xc.shape[0])),
+        ctypes.c_double(float(kap_corr)),
+        ctypes.c_double(float(kap_iso)),
+        ctypes.c_double(float(phi)),
+        ctypes.c_double(float(block_scale)),
+        lsc.ctypes.data_as(_F64_P) if lsc is not None else _NULL_F64,
+        Sc.ctypes.data_as(_I32_P),
+        ctypes.c_int32(int(Sc.shape[0])),
+        nprec.ctypes.data_as(_I32_P),
+        Cc.ctypes.data_as(_I32_P),
+        ctypes.c_int32(int(Cc.shape[0])),
+        RRc.ctypes.data_as(_F64_P),
+        rkc.ctypes.data_as(_I32_P),
+        ctypes.c_double(float(rho)),
+        ctypes.c_double(float(Vs)),
+        ctypes.c_double(float(Vw)),
+        lpc.ctypes.data_as(_F64_P),
+        slc.ctypes.data_as(_F64_P) if slc is not None else _NULL_F64,
+        smc.ctypes.data_as(_F64_P) if smc is not None else _NULL_F64,
+        ctypes.c_double(float(best_in)),
+        ctypes.c_double(float(cut)),
+        ctypes.c_int32(int(mode)),
+        out_6p.ctypes.data_as(_F64_P),
+        ctypes.byref(out_best),
+        ctypes.byref(out_tot),
+        top_sw.ctypes.data_as(_I32_P),
+        top_m.ctypes.data_as(_F64_P),
+        ctypes.byref(out_top_E),
+        ctypes.byref(out_np),
+    )
+    return float(out_best.value), float(out_tot.value), float(out_top_E.value), int(out_np.value)

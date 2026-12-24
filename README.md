@@ -33,14 +33,14 @@ pip install ".[dev]"
 ```python
 import apsidal
 
-# Single-locus fine-mapping (zero statistical tuning knobs; optional n is echoed in diagnostics only)
-res = apsidal.finemap(z, R)
+# Single-locus fine-mapping (optional scalar or per-variant 1D vector n for uneven-N meta-analysis)
+res = apsidal.finemap(z, R, n=n_vec_or_scalar)
 print(res.pip.shape, len(res.credible_sets), res.s_mismatch)
 
 # Multi-ancestry fine-mapping (dense LD required; n_list is used, mixed None raises ValueError)
 joint = apsidal.finemap_multi_ancestry([z_eur, z_eas, z_afr], [R_eur, R_eas, R_afr])
 
-# Batch colocalization with empirical-Bayes prior estimation and overlap adjustment (n1/n2 ignored)
+# Batch colocalization with empirical-Bayes prior estimation and overlap adjustment (scalar or per-variant vector n1/n2 supported)
 batch = apsidal.coloc_batch([{"z1": z_gwas, "z2": z_eqtl, "R": R}])
 print(batch["learned_priors"])
 
@@ -52,7 +52,7 @@ print(ann["annotation_enrichment"])
 v2g = apsidal.link_genes(res, variant_pos, genes_df, eqtl_coloc=eqtl_results)
 ```
 
-Standalone `coloc()` exposes optional priors (`p1_per_snp`, `p12_frac`, `v_alt1`, `v_alt2`) and `rho_overlap`; `coloc_batch()` learns them by EM. `finemap_multi_ancestry()` and `coloc_multi()` require dense LD (`FactoredLD`/sparse work in `finemap()`/`coloc()`). Optional `n` is echoed in `diagnostics` only; `n1`/`n2` are validated and ignored.
+Standalone `coloc()` exposes optional priors (`p1_per_snp`, `p12_frac`, `v_alt1`, `v_alt2`) and `rho_overlap`; `coloc_batch()` learns them by EM. `finemap_multi_ancestry()` and `coloc_multi()` require dense LD (`FactoredLD`/sparse work in `finemap()`/`coloc()`). Scalar `n` is echoed in `diagnostics` (0.0 change); a 1D per-variant `n` vector activates raw-scale nested-cohort meta-analysis in `finemap()` and `coloc()`. Use `apsidal.check_beta_scale()` to screen per-allele vs 1-SD beta/SE inputs.
 
 ## Benchmarks
 
@@ -60,7 +60,7 @@ All numbers below are read verbatim from [benchmarks/numbers.json](benchmarks/nu
 
 Evaluation spans eight disjoint splits (8,584 cases; `blind_v4` to `blind_v7` untouched during v0.10.0 development), an open-tier suite (scored once on the final candidate), CRISPRi K562 / Fulco / Open Targets L2G, plus 45 non-CAD real GWAS loci, 4 CAD loci, and 117 null blocks. Full contracts live in [CLAIM.md](CLAIM.md).
 
-No new sealed-tier gain claims are made for APSIDAL 0.10.0 beyond v0.9.0 Final gen_1 Slot 4/6 (0 new sealed runs; all 6/6 gen_2 slots untouched); see [CHANGELOG.md](CHANGELOG.md) for verified sealed summaries.
+No new sealed-tier gain claims are made for APSIDAL 0.11.0 (0 new sealed runs; all 6/6 gen_2 slots untouched). Below are fresh paired v0.10.0 to v0.11.0 results on the four open development/validation splits (`dev_odd` to `blind_v3`), mismatched-LD stress suites, uneven-N meta-analysis, V2G, and all five null classes.
 
 ### Fine-Mapping vs Incumbents on v2 Validation Split (1,073 Cases, 41 Loci)
 
@@ -68,7 +68,8 @@ FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All o
 
 | Method | Matched AUPRC | Matched Cov | K=12 Recall | OOS Cov | OOS AUPRC | Cross-Anc Cov | Corrupt Cov | Null Mean FPR | Polygenic FPR |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **APSIDAL 0.10.0** | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
+| **APSIDAL 0.11.0** | 0.473 | 0.970 | 0.806 | 0.937 | 0.345 | 1.000 | 0.983 | 0.000 | 0.000 |
+| APSIDAL 0.10.0 | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
 | APSIDAL 0.9.0 | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
 | APSIDAL 0.6.0 | 0.474 | 0.970 | 0.800 | 0.942 | 0.285 | 1.000 | 0.966 | 0.000 | 0.000 |
 | APSIDAL 0.3.1 | 0.461 | 0.969 | 0.756 | 0.944 | 0.190 | 0.889 | 0.968 | 0.000 | 0.000 |
@@ -77,7 +78,32 @@ FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All o
 | SuSiE-RSS + kriging QC + est_s | 0.448 | 0.887 | 0.611 | 0.212 | 0.115 | 0.085 | 0.181 | 0.160 | 0.960 |
 | FINEMAP 1.4.2 (15/suite) | 0.453 | 0.944 | 0.667 | 0.268 | 0.113 | 0.107 | 0.095 | 0.389 | 0.800 |
 
-### Open-Tier Benchmark (Scored Once on Final v0.10.0 Candidate; Sealed Tier Held Out)
+### Paired Quality Breakthrough: APSIDAL 0.10.0 to 0.11.0 (4-Split Pooled & Mismatched Stress)
+
+Measured fresh on all four open 1000G splits (`dev_odd` to `blind_v3`), mismatched-LD stress banks, uneven-N meta-analysis, V2G-EB, and all five null classes (206/206 native and 205+1 pure-Python tests pass).
+
+| Regime / Metric | v0.10.0 | APSIDAL 0.11.0 | Notes |
+|---|---:|---:|---|
+| S1 matched AUPRC (Cov / Pow) | 0.493 (0.968 / 0.756) | 0.502 (0.978 / 0.765) | +0.009 AUPRC, +1.0 pp Cov |
+| S1b dense K=12 AUPRC (Cov / Pow) | 0.628 (0.929 / 0.767) | 0.627 (0.926 / 0.765) | Hold within 0.0012 |
+| S2a OOS split AUPRC (Cov / Pow) | 0.303 (0.961 / 0.614) | 0.341 (0.952 / 0.619) | +12.5% AUPRC; zero-PIP 3 to 0 |
+| S2b OOS Finnish AUPRC (Cov / Pow) | 0.187 (0.930 / 0.408) | 0.233 (0.948 / 0.414) | +24.8% AUPRC, +1.9 pp Cov |
+| S2c OOS high-N AUPRC (Cov / Pow) | 0.409 (0.923 / 0.806) | 0.477 (0.929 / 0.800) | +16.4% AUPRC, +0.6 pp Cov |
+| S3 cross-ancestry AUPRC (Cov / Pow) | 0.134 (0.878 / 0.276) | 0.263 (0.924 / 0.276) | +96.8% AUPRC, +4.6 pp Cov; z0 41 to 2 |
+| S4 allele flips/outliers AUPRC (Pow) | 0.442 (0.840) | 0.465 (0.847) | +0.023 AUPRC, Cov 0.927 |
+| Gate11 Finnish 200-locus AUPRC (Cov) | 0.137 (0.902) | 0.225 (0.956) | +64.3% AUPRC; erased causals 31 to 18 |
+| Low-n ref n=100 AUPRC (Cov) | 0.255 (0.971) | 0.316 (0.970) | +24.2% AUPRC (Pow 0.558 to 0.550) |
+| Low-n ref n=251 AUPRC (Cov) | 0.403 (1.000) | 0.429 (0.989) | +6.4% AUPRC |
+| Moderate-SNR K=1..4 AUPRC (Pow / Cov) | 0.254 (0.537 / 0.946) | 0.265 (0.543 / 0.952) | +4.2% AUPRC, +0.7 pp Pow, +0.6 pp Cov |
+| Uneven-N meta dev/even matched AUPRC | 0.089 / 0.077 | 0.386 / 0.399 | 5-cohort nested (Cov 0.91/0.93; OOS split +113-203%, FIN even +12%) |
+| Real GWAS 21-gold mean PIP (med CS) | 0.371 (4) | 0.465 (3) | +25% mean PIP (SORT1/TM6SF2->1.0; rec 18->17) |
+| V2G-EB real-GWAS Top-1 (18 suites) | 0.745 | 0.766 | 17/18 suites up; 0/180 chromatin flips |
+| Polygenic x mismatch stress (672 loci) | 36 | 35 | Paired blind_v3 bank (mis6 29 to 28); original 672 bank 50 to 49; t3 28/33 hold |
+| Pure nulls S5a-e (1,000) / S5f (200) | 0 / 5 | 0 / 5 | Paired 0/500 NullOv, 0/100 role-swap, 0/5 50k |
+
+On real 1000G odd-chromosome loci with injected z-score outliers, isolated null outliers stay at 0/60 (9 SD and 20 SD) and Finnish 1-outlier AUPRC rises 0.142 to 0.187 (Cov 0.916 to 0.917), while multi-outlier coverage trades off modestly (EUR 1-outlier Cov 0.949 to 0.920, EUR 3-outlier Cov 0.957 to 0.911 / AUPRC 0.392 to 0.338, Finnish 3-outlier Cov 0.923 to 0.865).
+
+### Prior v0.10.0 Open-Tier Benchmark (Scored Once on Final v0.10.0 Candidate; Sealed Tier Held Out)
 
 Development of v0.10.0 used only `dev_odd`, `blind_even`, `blind_v2`, `blind_v3`, and synthetic stress tests; this open-tier suite ran once on the final candidate (3x interleaved same-container: 134.66 s to 126.72 s, ratio 0.941x). True nulls stay 0/150; polygenic stress stays 7/50.
 
@@ -197,7 +223,7 @@ Order-invariant `link_genes()` (21x paired medians, 1 thread) runs 35.20 ms matr
 - **Sealed-tier & single-locus scope:** No new sealed claims beyond v0.9.0 gen_1 Slot 4/6 (all 6/6 gen_2 slots untouched). Debiased `R_eff` is single-locus only; multi-ancestry requires dense LD; `link_genes()` with `eqtl_coloc` varies with `coverage` (0.056 diff; 0.0 without).
 - **Window-global noise covariance & isolated variants:** Joining two distinct-chromosome blocks shares one noise fit (G2 drops 18/47 CSs vs 14 in v0.8.0, G4 drops 7 vs 3; 0 false null sets). One-sided hidden-tag tests still report monomorphic tags as singletons under mismatched LD (39/40 C3a, 39/40 C3b).
 - **Large-locus sparse & operator solver:** Connected blocks exact (1000G p=3,300 8.89e-13); Lanczos + repair matches 59/60 mismatched loci (p=3,600 0.037 dPIP, 4/4 CSs; 50k RAM -37.5%, LD-matched 1-sig 1.9–2.7x faster). Tradeoffs: white-noise 50k 1->0 CS; 6-sig 10.3->20.4 s (50k) & 2.26->8.28 s (10k); `LinearOperator` 3.6k 0.37->5.47 s (10k 68.3 s / 4.26 GB); wide-band 33k 6.36->46.0 s.
-- **Open constant cliffs & V2G empirical weights:** 24 open sensitive-cliff rows (1.05 sparse rank cliff removed; 5 sparse bounds opened) plus 3 accepted declared priors on standalone `coloc()` — full inventory in [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
+- **Open constant cliffs & V2G empirical weights:** 33 open sensitive-cliff rows (1.05 sparse rank cliff removed; 5 sparse bounds opened) plus 3 accepted declared priors on standalone `coloc()` — full inventory in [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
 
 See [METHOD.md](METHOD.md) for exact equations, [CHANGELOG.md](CHANGELOG.md) for the complete tradeoff list, and [CLAIM.md](CLAIM.md) for verified contracts and split provenance.
 

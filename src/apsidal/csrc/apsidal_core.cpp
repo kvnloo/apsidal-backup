@@ -2022,6 +2022,373 @@ int32_t apsidal_csr_lanczos_f64(
     return k_eff;
 }
 
+
+// ---------------------------------------------------------------------------
+// Exact Matrix-Free 2-Effect Conditional-Gaussian Pair Kernel (M3)
+// ---------------------------------------------------------------------------
+
+static inline void apsidal_pair_eval_ordered(
+    int32_t s,
+    int32_t w,
+    double xs,
+    double xw,
+    double r,
+    double kap_corr,
+    double kap_iso,
+    double kap0,
+    double phi,
+    double block_scale,
+    const double* l_score,
+    int32_t p,
+    double Vs,
+    double Vw,
+    double lp_sum,
+    double* out_E,
+    double* out_ks,
+    double* out_P,
+    double* out_h
+) {
+    const double ks = kap0 + Vs;
+    const double r2 = r * r;
+    const double c = (1.0 - r2 > 0.0) ? (1.0 - r2) : 0.0;
+    const double y = xw - r * xs;
+    const double bs = (Vs / ks) * xs;
+    double phi_eff = phi;
+    if (phi > 0.0 && block_scale > 0.0 && l_score != nullptr) {
+        const double ls = l_score[s];
+        const double lw = l_score[w];
+        double l_pair = (ls > lw) ? ls : lw;
+        if (l_pair < 1.0) l_pair = 1.0;
+        const double ratio = static_cast<double>(p) / l_pair - 1.0;
+        if (ratio > 0.0) {
+            phi_eff = phi * (1.0 + block_scale * r2 * ratio);
+        }
+    }
+    double D = kap_corr * c + kap_iso * (1.0 + r2) + phi_eff * (bs * bs);
+    if (D < 1e-10) D = 1e-10;
+    const double P = (1.0 / Vw) + (r2 / ks) + (c * c) / D;
+    const double h = (r * xs) / ks + (c * y) / D;
+    const double E = 0.5 * (xs * xs) * Vs / (kap0 * ks)
+                   - 0.5 * std::log(ks / kap0)
+                   - 0.5 * std::log(Vw * P)
+                   + 0.5 * (h * h) / P
+                   + lp_sum;
+    *out_E = E;
+    *out_ks = ks;
+    *out_P = P;
+    *out_h = h;
+}
+
+static inline void apsidal_pair_accum_one(
+    double weight,
+    int32_t s,
+    int32_t w,
+    double xs,
+    double kap0,
+    double ks,
+    double P,
+    double h,
+    double r,
+    double Vs,
+    const double* sl,
+    const double* sm,
+    bool is_tie,
+    int32_t p,
+    double* out_6p
+) {
+    const double g = Vs / ks;
+    const double mw = h / P;
+    const double u = xs - r * mw;
+    const double ms = g * u;
+    const double es = g * kap0 + g * g * (u * u + (r * r) / P);
+    const double ew = mw * mw + 1.0 / P;
+
+    double o = 1.0;
+    if (sl != nullptr && sm != nullptr) {
+        const double a = sl[s] + sm[w];
+        const double b = sl[w] + sm[s];
+        const double diff = a - b;
+        const double sc = std::max(1e-9, std::abs(a) + std::abs(b));
+        if (std::abs(diff) <= 1e-11 * sc) {
+            o = 0.5;
+        } else {
+            const double z_o = 200.0 * diff / sc;
+            if (z_o > 40.0) o = 1.0;
+            else if (z_o < -40.0) o = 0.0;
+            else o = 1.0 / (1.0 + std::exp(-z_o));
+        }
+    } else if (is_tie) {
+        o = 0.5;
+    }
+
+    const std::size_t sp = static_cast<std::size_t>(p);
+    double* o00 = out_6p;
+    double* o01 = out_6p + sp;
+    double* o02 = out_6p + 2 * sp;
+    double* o10 = out_6p + 3 * sp;
+    double* o11 = out_6p + 4 * sp;
+    double* o12 = out_6p + 5 * sp;
+
+    if (o > 0.0) {
+        const double t = weight * o;
+        o00[s] += t;
+        o01[s] += t * ms;
+        o02[s] += t * es;
+        o10[w] += t;
+        o11[w] += t * mw;
+        o12[w] += t * ew;
+    }
+    if (o < 1.0) {
+        const double t = weight * (1.0 - o);
+        o00[w] += t;
+        o01[w] += t * mw;
+        o02[w] += t * ew;
+        o10[s] += t;
+        o11[s] += t * ms;
+        o12[s] += t * es;
+    }
+}
+
+void apsidal_pair_csr_f64(
+    const double* x,
+    int32_t p,
+    double kap_corr,
+    double kap_iso,
+    double phi,
+    double block_scale,
+    const double* l_score,
+    const int64_t* ptr,
+    const int32_t* idx,
+    const double* val,
+    double Vs,
+    double Vw,
+    const double* lp,
+    const double* sl,
+    const double* sm,
+    double best_in,
+    double cut,
+    int32_t mode,
+    double* out_6p,
+    double* out_best,
+    double* out_tot,
+    int32_t* out_top_sw,
+    double* out_top_m,
+    double* out_top_E,
+    int64_t* out_npairs
+) {
+    const double kap0 = std::max(1e-10, kap_corr + kap_iso);
+    double best = best_in;
+    double tot = 0.0;
+    int32_t top_s = out_top_sw[0];
+    int32_t top_w = out_top_sw[1];
+    double top_ms = out_top_m[0];
+    double top_mw = out_top_m[1];
+    double top_E = *out_top_E;
+    int64_t npairs = 0;
+
+    for (int32_t i = 0; i < p; ++i) {
+        if (!std::isfinite(lp[i])) continue;
+        const double xi = x[i];
+        const double xi2 = xi * xi;
+        const int64_t p0 = ptr[i];
+        const int64_t p1 = ptr[i + 1];
+        for (int64_t t = p0; t < p1; ++t) {
+            const int32_t j = idx[t];
+            if (j <= i || !std::isfinite(lp[j])) continue;
+            const double xj = x[j];
+            const double xj2 = xj * xj;
+            const double r = val[t];
+            const double lp_sum = lp[i] + lp[j];
+            const double mx2 = std::max(1.0, std::max(xi2, xj2));
+            const bool is_tie = (std::abs(xi2 - xj2) <= 1e-12 * mx2);
+            npairs += 1;
+
+            if (is_tie) {
+                double E1, ks1, P1, h1, E2, ks2, P2, h2;
+                apsidal_pair_eval_ordered(i, j, xi, xj, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E1, &ks1, &P1, &h1);
+                apsidal_pair_eval_ordered(j, i, xj, xi, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E2, &ks2, &P2, &h2);
+                const double Em = std::max(E1, E2);
+                if (mode == 0) {
+                    if (Em > best) best = Em;
+                } else {
+                    if (E1 >= best_in - cut) {
+                        const double q1 = 0.5 * std::exp(E1 - best_in);
+                        tot += q1;
+                        apsidal_pair_accum_one(q1, i, j, xi, kap0, ks1, P1, h1, r, Vs, sl, sm, true, p, out_6p);
+                    }
+                    if (E2 >= best_in - cut) {
+                        const double q2 = 0.5 * std::exp(E2 - best_in);
+                        tot += q2;
+                        apsidal_pair_accum_one(q2, j, i, xj, kap0, ks2, P2, h2, r, Vs, sl, sm, true, p, out_6p);
+                    }
+                }
+                if (Em > top_E) {
+                    top_E = Em;
+                    if (E1 >= E2) {
+                        top_s = i; top_w = j;
+                        const double mw_ = h1 / P1;
+                        top_mw = mw_; top_ms = (Vs / ks1) * (xi - r * mw_);
+                    } else {
+                        top_s = j; top_w = i;
+                        const double mw_ = h2 / P2;
+                        top_mw = mw_; top_ms = (Vs / ks2) * (xj - r * mw_);
+                    }
+                }
+            } else {
+                const int32_t s = (xi2 > xj2) ? i : j;
+                const int32_t w = (xi2 > xj2) ? j : i;
+                const double xs = (xi2 > xj2) ? xi : xj;
+                const double xw = (xi2 > xj2) ? xj : xi;
+                double E, ks, P, h;
+                apsidal_pair_eval_ordered(s, w, xs, xw, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E, &ks, &P, &h);
+                if (mode == 0) {
+                    if (E > best) best = E;
+                } else if (E >= best_in - cut) {
+                    const double q = std::exp(E - best_in);
+                    tot += q;
+                    apsidal_pair_accum_one(q, s, w, xs, kap0, ks, P, h, r, Vs, sl, sm, false, p, out_6p);
+                }
+                if (E > top_E) {
+                    top_E = E;
+                    top_s = s; top_w = w;
+                    const double mw_ = h / P;
+                    top_mw = mw_; top_ms = (Vs / ks) * (xs - r * mw_);
+                }
+            }
+        }
+    }
+    *out_best = best;
+    *out_tot = tot;
+    out_top_sw[0] = top_s;
+    out_top_sw[1] = top_w;
+    out_top_m[0] = top_ms;
+    out_top_m[1] = top_mw;
+    *out_top_E = top_E;
+    *out_npairs = npairs;
+}
+
+void apsidal_pair_rows_f64(
+    const double* x,
+    int32_t p,
+    double kap_corr,
+    double kap_iso,
+    double phi,
+    double block_scale,
+    const double* l_score,
+    const int32_t* S_idx,
+    int32_t n_S,
+    const int32_t* npre_S,
+    const int32_t* C_idx,
+    int32_t n_C,
+    const double* RR,
+    const int32_t* rank_arr,
+    double rho,
+    double Vs,
+    double Vw,
+    const double* lp,
+    const double* sl,
+    const double* sm,
+    double best_in,
+    double cut,
+    int32_t mode,
+    double* out_6p,
+    double* out_best,
+    double* out_tot,
+    int32_t* out_top_sw,
+    double* out_top_m,
+    double* out_top_E,
+    int64_t* out_npairs
+) {
+    const double kap0 = std::max(1e-10, kap_corr + kap_iso);
+    double best = best_in;
+    double tot = 0.0;
+    int32_t top_s = out_top_sw[0];
+    int32_t top_w = out_top_sw[1];
+    double top_ms = out_top_m[0];
+    double top_mw = out_top_m[1];
+    double top_E = *out_top_E;
+    int64_t npairs = 0;
+
+    for (int32_t qi = 0; qi < n_S; ++qi) {
+        const int32_t s = S_idx[qi];
+        if (!std::isfinite(lp[s])) continue;
+        const double xs = x[s];
+        const double xs2 = xs * xs;
+        const int32_t rs = rank_arr[s];
+        const int32_t lim = std::min(npre_S[qi], n_C);
+        const double* row = RR + static_cast<std::size_t>(qi) * static_cast<std::size_t>(n_C);
+        for (int32_t t = 0; t < lim; ++t) {
+            const int32_t w = C_idx[t];
+            if (w == s || !std::isfinite(lp[w])) continue;
+            const double r = row[t];
+            if (std::abs(r) > rho) continue;
+            const double xw = x[w];
+            const double xw2 = xw * xw;
+            const double mx2 = std::max(1.0, std::max(xs2, xw2));
+            if (rank_arr[w] <= rs) continue;
+            const bool is_tie = (std::abs(xs2 - xw2) <= 1e-12 * mx2);
+            npairs += 1;
+            const double lp_sum = lp[s] + lp[w];
+            if (is_tie) {
+                double E1, ks1, P1, h1, E2, ks2, P2, h2;
+                apsidal_pair_eval_ordered(s, w, xs, xw, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E1, &ks1, &P1, &h1);
+                apsidal_pair_eval_ordered(w, s, xw, xs, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E2, &ks2, &P2, &h2);
+                const double Em = std::max(E1, E2);
+                if (mode == 0) {
+                    if (Em > best) best = Em;
+                } else {
+                    if (E1 >= best_in - cut) {
+                        const double q1 = 0.5 * std::exp(E1 - best_in);
+                        tot += q1;
+                        apsidal_pair_accum_one(q1, s, w, xs, kap0, ks1, P1, h1, r, Vs, sl, sm, true, p, out_6p);
+                    }
+                    if (E2 >= best_in - cut) {
+                        const double q2 = 0.5 * std::exp(E2 - best_in);
+                        tot += q2;
+                        apsidal_pair_accum_one(q2, w, s, xw, kap0, ks2, P2, h2, r, Vs, sl, sm, true, p, out_6p);
+                    }
+                }
+                if (Em > top_E) {
+                    top_E = Em;
+                    if (E1 >= E2) {
+                        top_s = s; top_w = w;
+                        const double mw_ = h1 / P1;
+                        top_mw = mw_; top_ms = (Vs / ks1) * (xs - r * mw_);
+                    } else {
+                        top_s = w; top_w = s;
+                        const double mw_ = h2 / P2;
+                        top_mw = mw_; top_ms = (Vs / ks2) * (xw - r * mw_);
+                    }
+                }
+            } else {
+                double E, ks, P, h;
+                apsidal_pair_eval_ordered(s, w, xs, xw, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E, &ks, &P, &h);
+                if (mode == 0) {
+                    if (E > best) best = E;
+                } else if (E >= best_in - cut) {
+                    const double q = std::exp(E - best_in);
+                    tot += q;
+                    apsidal_pair_accum_one(q, s, w, xs, kap0, ks, P, h, r, Vs, sl, sm, false, p, out_6p);
+                }
+                if (E > top_E) {
+                    top_E = E;
+                    top_s = s; top_w = w;
+                    const double mw_ = h / P;
+                    top_mw = mw_; top_ms = (Vs / ks) * (xs - r * mw_);
+                }
+            }
+        }
+    }
+    *out_best = best;
+    *out_tot = tot;
+    out_top_sw[0] = top_s;
+    out_top_sw[1] = top_w;
+    out_top_m[0] = top_ms;
+    out_top_m[1] = top_mw;
+    *out_top_E = top_E;
+    *out_npairs = npairs;
+}
+
 int32_t apsidal_has_openmp(void) {
 #ifdef _OPENMP
     return 1;

@@ -261,10 +261,13 @@ def link_genes(
     g_ids = [str(x) for x in gdf["gene_id"].tolist()]
     g_names = [str(x) for x in gdf["gene_name"].tolist()] if "gene_name" in gdf.columns else g_ids
     g_tss = np.asarray(gdf["tss"].to_numpy(dtype=np.float64))
-    g_start = np.asarray(gdf["start"].to_numpy(dtype=np.float64)) if "start" in gdf.columns else g_tss
-    g_end = np.asarray(gdf["end"].to_numpy(dtype=np.float64)) if "end" in gdf.columns else g_tss
-    if not (np.all(np.isfinite(g_tss)) and np.all(np.isfinite(g_start)) and np.all(np.isfinite(g_end))):
+    g_start_raw = np.asarray(gdf["start"].to_numpy(dtype=np.float64)) if "start" in gdf.columns else g_tss
+    g_end_raw = np.asarray(gdf["end"].to_numpy(dtype=np.float64)) if "end" in gdf.columns else g_tss
+    if not (np.all(np.isfinite(g_tss)) and np.all(np.isfinite(g_start_raw)) and np.all(np.isfinite(g_end_raw))):
         raise ValueError("genes coordinates (tss/start/end) contain non-finite values")
+    g_lo = np.minimum(g_start_raw, g_end_raw)
+    g_hi = np.maximum(g_start_raw, g_end_raw)
+    g_len = g_hi - g_lo
 
     id_to_idx = {_strip_gene_version(gid): i for i, gid in enumerate(g_ids)}
     name_to_idx = {gn: i for i, gn in enumerate(g_names)}
@@ -277,15 +280,25 @@ def link_genes(
         raise ValueError(f"is_exon shape {exon_arr.shape} != ({p},)")
 
     # Variant-level evidence log-odds matrix E[g, j]
-    # 1. Smooth TSS + gene-body power-law decay (3D Gaussian-polymer exponent 1.5,
-    #    chromatin contact scale d0 = 10 kb): geometric mean of (1 + d_tss/d0) and
-    #    (1 + d_body/d0), continuous across gene boundaries with no gene-length floor.
-    d_tss = np.abs(pos[None, :] - g_tss[:, None])
-    d_body = np.maximum(0.0, np.maximum(g_start[:, None] - pos[None, :], pos[None, :] - g_end[:, None]))
-    in_body = d_body == 0.0
+    # 1. Two-mechanism 3D Gaussian-polymer contact mixture (exponent 2 * decay = 1.5,
+    #    chromatin contact scale d0 = 10 kb): equal mixture of promoter (TSS) contact
+    #    and Flory-gyration length-normalized gene-body contact (1 + L_g/d0)^(-1/2).
+    #    Falls back seamlessly to pure TSS contact when start/end are absent (L_g = 0),
+    #    and is continuous across all gene boundaries.
     d0 = 10_000.0
     decay = 0.75
-    log_dist = -decay * (np.log1p(d_tss / d0) + np.log1p(d_body / d0))
+    poly_exp = 2.0 * decay
+    len_norm = np.sqrt(1.0 + g_len / d0)[:, None]
+
+    def _polymer_log_dist(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        dt = np.abs(coords[None, :] - g_tss[:, None])
+        db = np.maximum(0.0, np.maximum(g_lo[:, None] - coords[None, :], coords[None, :] - g_hi[:, None]))
+        w_tss = (1.0 + dt / d0) ** (-poly_exp)
+        w_body = ((1.0 + db / d0) ** (-poly_exp)) / len_norm
+        return np.log(np.maximum(0.5 * (w_tss + w_body), 1e-300)), dt, db
+
+    log_dist, d_tss, d_body = _polymer_log_dist(pos)
+    in_body = d_body == 0.0
 
     # 2. Coding and exonic variant-in-gene-body evidence (empirical biological priors)
     log_coding = np.where(in_body & coding_arr[None, :], 3.5, 0.0)
@@ -337,8 +350,17 @@ def link_genes(
             if not used_snp and pp4 > 0.0:
                 eqtl_var_pp[gi] = np.maximum(eqtl_var_pp[gi], pp4)
 
-    # 4. Chromatin accessibility-to-gene links (INTAGLIO format)
+    # 4. Chromatin accessibility-to-gene links (INTAGLIO format) with Empirical-Bayes
+    #    precision-weighted fusion: specificity-normalized link strength P_tilde in [0, 1)
+    #    weighted by (a) exact zero-RNG table-level cis-concordance Bayes factor v_cis
+    #    (HalfNormal(0, 1) prior) and (b) unified PIP-vs-background Bernoulli deviance
+    #    enrichment (null-centered Beta(mu_bar, 1 - mu_bar) prior with locus spatial coverage
+    #    floor, smooth across all p >= 1), yielding bounded log BF = log1p(kappa * P_tilde).
     log_intaglio = np.zeros((G, p), dtype=np.float64)
+    p_chr = np.zeros((G, p), dtype=np.float64)
+    chromatin_kappa = 0.0
+    chromatin_v_cis = 0.0
+    chromatin_v_var = 0.0
     if intaglio_links is not None and len(intaglio_links) > 0:
         idf = intaglio_links if isinstance(intaglio_links, pd.DataFrame) else pd.DataFrame(intaglio_links)
         chrom_str = None if chrom is None else _norm_chrom(chrom)
@@ -363,6 +385,10 @@ def link_genes(
             for cname, col in (("start", st_col), ("end", en_col), ("p_link", pl_col)):
                 if col is not None:
                     _reject_non_real_dtype(col.dtype, f"intaglio_links {cname}")
+        locus_gis: list[int] = []
+        locus_mids: list[float] = []
+        locus_widths: list[float] = []
+        locus_pls: list[float] = []
         n_rows = len(idf)
         for s0 in range(0, n_rows, _CHUNK_ROWS):
             s1 = min(n_rows, s0 + _CHUNK_ROWS)
@@ -403,10 +429,87 @@ def link_genes(
                 if not (math.isfinite(st) and math.isfinite(en) and math.isfinite(pl_f)) or pl_f <= 0.0:
                     continue
                 pl = 0.999999 if pl_f > 0.999999 else pl_f
-                hit = (pos >= st) & (pos <= en)
-                if np.any(hit):
-                    # Zero-tuning log(1 + odds) = -log(1 - p_link)
-                    log_intaglio[gi, hit] = np.maximum(log_intaglio[gi, hit], -math.log1p(-pl))
+                lo_p = st if st <= en else en
+                hi_p = en if st <= en else st
+                locus_gis.append(gi)
+                locus_mids.append(0.5 * (lo_p + hi_p))
+                locus_widths.append(max(1.0, hi_p - lo_p))
+                locus_pls.append(pl)
+                if p > 0:
+                    hit = (pos >= lo_p) & (pos <= hi_p)
+                    if np.any(hit):
+                        p_chr[gi, hit] = np.maximum(p_chr[gi, hit], pl)
+
+        if locus_pls and p > 0 and np.any(p_chr > 0.0):
+            # 4a. Per-variant gene-specificity normalized chromatin evidence in [0, 1)
+            s_j = np.sum(np.sort(p_chr, axis=0), axis=0, keepdims=True)
+            p_tilde = p_chr / (1.0 - p_chr + s_j)
+
+            # 4b. Exact zero-RNG cis-structure Bayes factor (HalfNormal(0, 1) prior) in bounded chunks
+            n_loc = len(locus_pls)
+            if G >= 2:
+                num_terms: list[float] = []
+                den2_terms: list[float] = []
+                for c0 in range(0, n_loc, _CHUNK_ROWS):
+                    c1 = min(n_loc, c0 + _CHUNK_ROWS)
+                    mids_c = np.asarray(locus_mids[c0:c1], dtype=np.float64)
+                    pls_c = np.asarray(locus_pls[c0:c1], dtype=np.float64)
+                    gis_c = np.asarray(locus_gis[c0:c1], dtype=np.int64)
+                    ld_c, _, _ = _polymer_log_dist(mids_c)
+                    mean_c = np.mean(np.sort(ld_c, axis=0), axis=0)
+                    var_c = np.mean(np.sort((ld_c - mean_c[None, :]) ** 2, axis=0), axis=0)
+                    z_c = ld_c[gis_c, np.arange(c1 - c0)] - mean_c
+                    num_terms.extend((pls_c * z_c).tolist())
+                    den2_terms.extend(((pls_c ** 2) * var_c).tolist())
+                num_cis = math.fsum(sorted(num_terms))
+                den2_cis = math.fsum(sorted(den2_terms))
+                sum_p = math.fsum(sorted(locus_pls))
+                sum_p2 = math.fsum(sorted(x * x for x in locus_pls))
+                n_eff = (sum_p * sum_p) / max(sum_p2, 1e-12)
+                if den2_cis > 1e-12:
+                    z_cis = num_cis / math.sqrt(den2_cis)
+                    arg_exp = min(500.0, 0.5 * n_eff * z_cis * z_cis / (1.0 + n_eff))
+                    cdf_val = 0.5 * math.erfc(-math.sqrt(n_eff / (1.0 + n_eff)) * z_cis / math.sqrt(2.0))
+                    bf_cis = (2.0 / math.sqrt(1.0 + n_eff)) * math.exp(arg_exp) * cdf_val
+                    chromatin_v_cis = bf_cis / (1.0 + bf_cis)
+                else:
+                    chromatin_v_cis = 0.5
+            else:
+                chromatin_v_cis = 0.5
+
+            # 4c. Unified PIP-vs-background enrichment (smooth across p = 1 and p > 1)
+            c_j = np.max(p_tilde, axis=0)
+            n1 = math.fsum(sorted(pip.tolist()))
+            n0 = math.fsum(sorted((1.0 - pip).tolist()))
+            s1 = math.fsum(sorted((pip * c_j).tolist()))
+            s0 = math.fsum(sorted(((1.0 - pip) * c_j).tolist()))
+            span = max(float(max(pos.max(), g_hi.max()) - min(pos.min(), g_lo.min())), 2.0 * d0)
+            cov_sp = min(
+                0.95,
+                max(1e-4, math.fsum(sorted(w * pl for w, pl in zip(locus_widths, locus_pls))) / span),
+            )
+            m_sp = max(1.0, span / d0)
+            n_bg = max(n0, m_sp)
+            s_bg = max(s0, n_bg * cov_sp)
+            if n1 > 1e-12:
+                mu_bar = (s1 + s_bg) / (n1 + n_bg)
+                mu_bar_c = min(max(mu_bar, 1e-9), 1.0 - 1e-9)
+                mu1 = (s1 + mu_bar) / (n1 + 1.0)
+                mu0 = (s_bg + mu_bar) / (n_bg + 1.0)
+                mu1_c = min(max(mu1, 1e-9), 1.0 - 1e-9)
+                mu0_c = min(max(mu0, 1e-9), 1.0 - 1e-9)
+                if mu1 > mu0:
+                    llr = max(0.0, (
+                        s1 * math.log(mu1_c / mu_bar_c)
+                        + max(0.0, n1 - s1) * math.log((1.0 - mu1_c) / (1.0 - mu_bar_c))
+                        + s_bg * math.log(mu0_c / mu_bar_c)
+                        + max(0.0, n_bg - s_bg) * math.log((1.0 - mu0_c) / (1.0 - mu_bar_c))
+                    ))
+                    n_harm = (n1 * n_bg) / (n1 + n_bg)
+                    log_bf = llr - 0.5 * math.log1p(n_harm)
+                    chromatin_v_var = 1.0 / (1.0 + math.exp(-max(-500.0, min(500.0, log_bf))))
+                    chromatin_kappa = chromatin_v_cis * chromatin_v_var * math.log1p(llr)
+            log_intaglio = np.log1p(chromatin_kappa * p_tilde)
 
     # 5. Gene-level regulatory network centrality (nomos GRNResult or DataFrame)
     log_grn = np.zeros(G, dtype=np.float64)
@@ -475,13 +578,18 @@ def link_genes(
         + log_grn[:, None]
         + log_de[:, None]
     )
-    # Include empirical-Bayes unmapped/non-regulatory background state g = 0
-    # with sublinear tempered mean contact weight mean(w**decay) so gene-desert
-    # false positives are damped while preserving sum_g P(g | j) < 1 and
-    # cross-element activity scaling (reuses decay = 0.75 as outer tempering exponent).
+    # Include scale-invariant (IIA-preserving) unmapped/non-regulatory background
+    # state g = 0 using tempered peak cis-contact weight 0.10 * max_g(w_dist)^decay
+    # (independent of candidate gene count G so sparse loci are not crushed while gene
+    # deserts are damped and sum_g P(g | j) < 1), anchored by the prior-weighted mean
+    # chromatin log-BF to preserve cross-locus posterior calibration.
     if p > 0:
-        w0 = np.mean(np.sort(np.exp(decay * log_dist), axis=0), axis=0, keepdims=True)
-        log_w0 = np.log(np.maximum(w0, 1e-300))
+        max_ld = np.max(log_dist, axis=0, keepdims=True)
+        log_w0 = math.log(0.10) + decay * max_ld
+        if chromatin_kappa > 0.0:
+            ex0 = np.exp(log_dist - max_ld)
+            q0 = ex0 / np.maximum(np.sum(np.sort(ex0, axis=0), axis=0, keepdims=True), 1e-12)
+            log_w0 = log_w0 + np.sum(np.sort(q0 * log_intaglio, axis=0), axis=0, keepdims=True)
         mx = np.maximum(np.max(logits_gj, axis=0, keepdims=True), log_w0)
         ex = np.exp(logits_gj - mx)
         denom = np.sum(np.sort(ex, axis=0), axis=0, keepdims=True) + np.exp(log_w0 - mx)
@@ -552,5 +660,8 @@ def link_genes(
             "pip_sum": float(pip_sum),
             "posterior_sum": float(np.sum(post_g)),
             "n_eqtl_coloc": int(len(eqtl_coloc)) if eqtl_coloc else 0,
+            "chromatin_eb_kappa": float(chromatin_kappa),
+            "chromatin_v_cis": float(chromatin_v_cis),
+            "chromatin_v_var": float(chromatin_v_var),
         },
     }
